@@ -150,6 +150,14 @@
    #:record-layer-ack-output
    #:adopt-record-layer-from-tls-stream
 
+   ;; Record engine: what the driver asks before arming interest, and the alert
+   ;; it stages through the layer's own queue
+   #:record-layer-readiness
+   #:record-layer-stage-alert
+   #:record-layer-output-pending-p
+   #:record-layer-output-remaining
+   #:record-layer-transport-eof-p
+
    ;; Record engine: what is left of a stream that has been handed over
    #:tls-stream-spent-p
 
@@ -165,6 +173,9 @@
    #:tls-output-ack-overrun-outstanding
    #:tls-stream-spent
    #:tls-stream-spent-operation
+   #:tls-record-layer-ended
+   #:tls-record-layer-ended-operation
+   #:tls-record-layer-ended-cause
 
    ;; Record content types, as returned by RECORD-LAYER-TAKE-MESSAGE and
    ;; accepted by RECORD-LAYER-SUBMIT-PLAINTEXT

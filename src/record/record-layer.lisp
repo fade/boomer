@@ -269,7 +269,21 @@
   (out-source nil :type (or null octet-vector))
   (out-start 0 :type fixnum)
   (out-end 0 :type fixnum)
-  (out-content-type 0 :type fixnum))
+  (out-content-type 0 :type fixnum)
+  ;; The layer's own outbound staging, apart from the caller's submission
+  ;; above and not subject to the refusal that guards it.  OUT-FATAL holds the
+  ;; plaintext of a staged fatal alert until it is framed.  OUT-QUEUE holds
+  ;; warning alerts and records the layer generates itself, each one record,
+  ;; as (CONTENT-TYPE . PLAINTEXT) in staging order.
+  (out-fatal nil :type (or null octet-vector))
+  (out-queue nil :type list)
+  ;; Connection state for the readiness report.  FAILED-P is set when a fed
+  ;; path signals a protocol fault or a fatal alert is staged, and is never
+  ;; cleared.  FATAL-STAGED-P records that the one fatal alert was accepted.
+  ;; CLOSE-STAGED-P records that close_notify was staged.
+  (failed-p nil :type boolean)
+  (fatal-staged-p nil :type boolean)
+  (close-staged-p nil :type boolean))
 
 (declaim (inline record-layer-in-content-type
                  record-layer-in-version
@@ -608,25 +622,41 @@
 ;;; still encrypt straight to the stream, which is what every existing caller
 ;;; does and what the Gray stream needs.
 
-(defun record-layer-output-pending-p (layer)
-  "True while LAYER still owes the transport octets from an earlier submission."
+(defun record-layer-submission-pending-p (layer)
+  "True while a framed record of LAYER is not fully acknowledged or the caller's
+   submission has plaintext left to frame.  This is the condition under which
+   RECORD-LAYER-SUBMIT-PLAINTEXT refuses a second submission; records the layer
+   staged for itself do not enter it."
   (declare (type record-layer layer))
   (or (and (record-layer-out-record layer) t)
       (< (record-layer-out-start layer) (record-layer-out-end layer))))
 
-(defun record-layer-output-remaining (layer)
-  "How many octets LAYER has still to hand out for the current submission.
+(defun record-layer-output-pending-p (layer)
+  "True while LAYER owes the transport octets: a framed record not yet fully
+   acknowledged, plaintext of the caller's submission not yet framed, or an
+   alert or record the layer staged for itself.  Frames nothing and spends no
+   sequence number."
+  (declare (type record-layer layer))
+  (or (record-layer-submission-pending-p layer)
+      (and (record-layer-out-fatal layer) t)
+      (and (record-layer-out-queue layer) t)))
 
-   This is a diagnostic total rather than a wire count: the part of it that is
-   already framed is ciphertext, and the rest is plaintext that has not been cut
-   into records yet, so encryption and padding will change what the second part
-   finally weighs."
+(defun record-layer-output-remaining (layer)
+  "How many octets LAYER has still to hand out, as a diagnostic total.
+
+   This is not a wire count.  The part already framed is ciphertext.  The rest is
+   plaintext not yet cut into records, from the caller's submission and from the
+   alerts and records the layer staged for itself, and encryption and padding
+   change what that part finally weighs on the wire."
   (declare (type record-layer layer))
   (+ (let ((record (record-layer-out-record layer)))
        (if record
            (- (length record) (record-layer-out-record-sent layer))
            0))
-     (- (record-layer-out-end layer) (record-layer-out-start layer))))
+     (- (record-layer-out-end layer) (record-layer-out-start layer))
+     (length (or (record-layer-out-fatal layer) #()))
+     (loop for (nil . plaintext) in (record-layer-out-queue layer)
+           sum (length plaintext))))
 
 (defun record-layer-submit-plaintext (layer content-type data
                                       &key (start 0) (end (length data)))
@@ -644,13 +674,23 @@
    in the middle of a record it has started receiving, and the layer has no way
    to tell the peer that the rest is not coming.
 
+   Signals TLS-RECORD-LAYER-ENDED once the layer has failed or close_notify has
+   been staged, because the payload would follow a fatal alert or a close onto
+   the wire.
+
    An empty span stages nothing and produces no record."
   (declare (type record-layer layer)
            (type octet-vector data))
   (unless (<= 0 start end (length data))
     (error "record-layer-submit-plaintext: [~D,~D) lies outside a buffer of ~D octets."
            start end (length data)))
-  (when (record-layer-output-pending-p layer)
+  (cond ((record-layer-failed-p layer)
+         (error 'tls-record-layer-ended
+                :content-type content-type :operation :submit :cause :failed))
+        ((record-layer-close-staged-p layer)
+         (error 'tls-record-layer-ended
+                :content-type content-type :operation :submit :cause :close-notify)))
+  (when (record-layer-submission-pending-p layer)
     (error 'tls-output-in-flight
            :content-type (record-layer-out-content-type layer)
            :outstanding (record-layer-output-remaining layer)))
@@ -660,10 +700,149 @@
         (record-layer-out-content-type layer) content-type)
   (- end start))
 
+(defun record-layer-fail (layer)
+  "Put LAYER in the failed state and abandon any partly read inbound record.
+
+   Results already held stay takeable.  The feed accepts nothing further, and
+   the outbound side stays usable, so an alert can be staged and drained."
+  (declare (type record-layer layer))
+  (setf (record-layer-failed-p layer) t
+        (record-layer-in-phase layer) :idle
+        (record-layer-in-header layer) 0
+        (record-layer-in-header-seen layer) 0
+        (record-layer-in-body-filled layer) 0)
+  layer)
+
+(defun record-layer-stage-record (layer content-type data)
+  "Queue DATA as one record of CONTENT-TYPE that LAYER generated itself, behind
+   anything already queued.  Returns NIL.
+
+   The queue is the layer's own.  Staging into it never signals
+   TLS-OUTPUT-IN-FLIGHT, and the record goes out after the caller's submission,
+   in staging order.  DATA is copied and is never fragmented, so it must fit the
+   fragment limit.
+
+   Signals TLS-RECORD-LAYER-ENDED once the layer has failed or close_notify has
+   been staged."
+  (declare (type record-layer layer)
+           (type fixnum content-type)
+           (type octet-vector data))
+  (cond ((record-layer-failed-p layer)
+         (error 'tls-record-layer-ended
+                :content-type content-type :operation :stage-record :cause :failed))
+        ((record-layer-close-staged-p layer)
+         (error 'tls-record-layer-ended
+                :content-type content-type :operation :stage-record
+                :cause :close-notify)))
+  (let ((limit (min (record-layer-max-send-fragment layer)
+                    (record-layer-max-out-plaintext layer))))
+    (when (> (length data) limit)
+      (error "record-layer-stage-record: a record of ~D octets exceeds the fragment limit of ~D."
+             (length data) limit)))
+  (setf (record-layer-out-queue layer)
+        (nconc (record-layer-out-queue layer)
+               (list (cons content-type (copy-seq data)))))
+  nil)
+
+(defun record-layer-stage-alert (layer level description)
+  "Stage an alert of LEVEL and DESCRIPTION in LAYER's own outbound queue.
+   Returns how many octets of the caller's submission were discarded, which is
+   zero for a warning alert.
+
+   A warning alert queues behind the caller's submission and behind records the
+   layer has already staged.  Staging close_notify ends the outbound direction:
+   later submissions and warning alerts are refused, and the readiness report
+   is (:CLOSED) once the alert has drained.
+
+   A fatal alert is the next record framed once the record now outstanding has
+   fully drained.  Staging it discards the unframed remainder of the caller's
+   submission and empties the layer's queue.  It also fails the layer, which
+   ends the inbound direction.  The outstanding record is left exactly as it was
+   handed out: its octets are owed to the peer, and producing them spent a
+   sequence number.
+
+   Never signals TLS-OUTPUT-IN-FLIGHT.  Signals TLS-RECORD-LAYER-ENDED for a
+   warning alert once the layer has failed or close_notify has been staged, and
+   for a fatal alert once one has been staged or close_notify has drained.
+   A fatal alert is therefore accepted at most once, and not at all once
+   close_notify has drained."
+  (declare (type record-layer layer))
+  (unless (or (eql level +alert-level-warning+) (eql level +alert-level-fatal+))
+    (error "record-layer-stage-alert: alert level ~S is neither warning (1) nor fatal (2)."
+           level))
+  (check-type description (unsigned-byte 8))
+  (flet ((refuse (cause)
+           (error 'tls-record-layer-ended
+                  :content-type +content-type-alert+ :operation :alert :cause cause)))
+    (let ((alert (octet-vector level description)))
+      (cond
+        ((= level +alert-level-fatal+)
+         (cond ((record-layer-fatal-staged-p layer) (refuse :failed))
+               ((and (record-layer-close-staged-p layer)
+                     (not (record-layer-output-pending-p layer)))
+                (refuse :close-notify)))
+         (let ((discarded (- (record-layer-out-end layer)
+                             (record-layer-out-start layer))))
+           ;; Only the plaintext cursor moves.  OUT-RECORD is left as handed out.
+           (setf (record-layer-out-source layer) nil
+                 (record-layer-out-start layer) 0
+                 (record-layer-out-end layer) 0
+                 (record-layer-out-queue layer) nil
+                 (record-layer-out-fatal layer) alert
+                 (record-layer-fatal-staged-p layer) t)
+           (record-layer-fail layer)
+           discarded))
+        (t
+         (cond ((record-layer-failed-p layer) (refuse :failed))
+               ((record-layer-close-staged-p layer) (refuse :close-notify)))
+         (setf (record-layer-out-queue layer)
+               (nconc (record-layer-out-queue layer)
+                      (list (cons +content-type-alert+ alert))))
+         (when (= description +alert-close-notify+)
+           (setf (record-layer-close-staged-p layer) t))
+         0)))))
+
+(defun record-layer-frame-record (layer content-type source from to)
+  "Frame SOURCE[from,to) as one whole wire record of CONTENT-TYPE, header and
+   body together, and hold it as LAYER's outstanding record.  Returns the record.
+
+   With a write cipher installed the fragment is encrypted, which advances the
+   cipher's sequence number once, and the record carries the application_data
+   outer type.  Without one the record carries CONTENT-TYPE in the clear."
+  (declare (type record-layer layer)
+           (type fixnum content-type from to)
+           (type octet-vector source))
+  (let ((cipher (record-layer-write-cipher layer)))
+    (multiple-value-bind (body body-start body-end outer-type)
+        (if cipher
+            (let ((encrypted (tls13-encrypt-record cipher content-type source
+                                                   :start from :end to)))
+              (values encrypted 0 (length encrypted)
+                      +content-type-application-data+))
+            (values source from to content-type))
+      (let* ((body-length (- body-end body-start))
+             (record (make-octet-vector (+ 5 body-length))))
+        (declare (type fixnum body-length))
+        (setf (aref record 0) outer-type
+              (aref record 1) (ldb (byte 8 8) +tls-1.2+)
+              (aref record 2) (ldb (byte 8 0) +tls-1.2+)
+              (aref record 3) (ldb (byte 8 8) body-length)
+              (aref record 4) (ldb (byte 8 0) body-length))
+        (replace record body :start1 5 :start2 body-start :end2 body-end)
+        (setf (record-layer-out-record layer) record
+              (record-layer-out-record-sent layer) 0)
+        record))))
+
 (defun record-layer-frame-next-record (layer)
-  "Cut the next fragment out of LAYER's submission and frame it as one whole
-   wire record, header and body together.  Returns the record, or NIL once the
-   submission is spent.
+  "Frame the next record LAYER owes the transport and hold it as the outstanding
+   record.  Returns the record, or NIL once nothing is staged.
+
+   The record is cut from the first of these that holds anything:
+     1. a staged fatal alert;
+     2. the caller's submission, one fragment of it;
+     3. the layer's own queue, one record, in staging order.
+   Staging a fatal alert empties the queue and discards the unframed part of the
+   submission, so nothing follows it.
 
    This is the one place on this path where the write cipher's sequence number
    advances, and it advances once per record.  Everything downstream works from
@@ -673,47 +852,40 @@
    goes out, and the peer would count differently from us for the rest of the
    connection."
   (declare (type record-layer layer))
+  (let ((fatal (record-layer-out-fatal layer)))
+    (when fatal
+      (return-from record-layer-frame-next-record
+        (prog1 (record-layer-frame-record layer +content-type-alert+
+                                          fatal 0 (length fatal))
+          (setf (record-layer-out-fatal layer) nil)))))
   (let ((source (record-layer-out-source layer))
         (from (record-layer-out-start layer))
         (to (record-layer-out-end layer)))
     (declare (type fixnum from to))
-    (when (or (null source) (>= from to))
-      ;; Spent.  Release the caller's vector rather than keep an exhausted
-      ;; reference to it, so a drained layer holds nothing of theirs.
-      (setf (record-layer-out-source layer) nil
-            (record-layer-out-start layer) 0
-            (record-layer-out-end layer) 0)
-      (return-from record-layer-frame-next-record nil))
-    (let ((limit (min (record-layer-max-send-fragment layer)
-                      (record-layer-max-out-plaintext layer)))
-          (content-type (record-layer-out-content-type layer))
-          (cipher (record-layer-write-cipher layer)))
-      (declare (type fixnum limit))
-      (when (< limit 1)
-        (error "record-layer-pending-output: a fragment limit of ~D octets can carry nothing."
-               limit))
-      (let ((stop (min to (+ from limit))))
-        (declare (type fixnum stop))
-        (multiple-value-bind (body body-start body-end outer-type)
-            (if cipher
-                (let ((encrypted (tls13-encrypt-record cipher content-type source
-                                                       :start from :end stop)))
-                  (values encrypted 0 (length encrypted)
-                          +content-type-application-data+))
-                (values source from stop content-type))
-          (let* ((body-length (- body-end body-start))
-                 (record (make-octet-vector (+ 5 body-length))))
-            (declare (type fixnum body-length))
-            (setf (aref record 0) outer-type
-                  (aref record 1) (ldb (byte 8 8) +tls-1.2+)
-                  (aref record 2) (ldb (byte 8 0) +tls-1.2+)
-                  (aref record 3) (ldb (byte 8 8) body-length)
-                  (aref record 4) (ldb (byte 8 0) body-length))
-            (replace record body :start1 5 :start2 body-start :end2 body-end)
-            (setf (record-layer-out-start layer) stop
-                  (record-layer-out-record layer) record
-                  (record-layer-out-record-sent layer) 0)
-            record))))))
+    (if (or (null source) (>= from to))
+        ;; Spent.  Release the caller's vector rather than keep an exhausted
+        ;; reference to it, so a drained layer holds nothing of theirs.
+        (setf (record-layer-out-source layer) nil
+              (record-layer-out-start layer) 0
+              (record-layer-out-end layer) 0)
+        (let ((limit (min (record-layer-max-send-fragment layer)
+                          (record-layer-max-out-plaintext layer))))
+          (declare (type fixnum limit))
+          (when (< limit 1)
+            (error "record-layer-pending-output: a fragment limit of ~D octets can carry nothing."
+                   limit))
+          (let ((stop (min to (+ from limit))))
+            (declare (type fixnum stop))
+            (return-from record-layer-frame-next-record
+              (prog1 (record-layer-frame-record layer
+                                                (record-layer-out-content-type layer)
+                                                source from stop)
+                (setf (record-layer-out-start layer) stop)))))))
+  (let ((entry (first (record-layer-out-queue layer))))
+    (when entry
+      (prog1 (record-layer-frame-record layer (car entry)
+                                        (cdr entry) 0 (length (cdr entry)))
+        (pop (record-layer-out-queue layer))))))
 
 (defun record-layer-pending-output (layer)
   "The octets LAYER wants the transport to send, as (VALUES vector start end).
@@ -724,9 +896,12 @@
    RECORD-LAYER-ACK-OUTPUT.  Asking again without acknowledging anything returns
    the same span: a record is framed once and then held until it has all gone.
 
-   A fragment is cut and encrypted here only when no record is outstanding and
-   the submission still has plaintext left.  Its size is the smaller of
-   MAX-SEND-FRAGMENT and the layer's MAX-OUT-PLAINTEXT budget.
+   A record is framed and encrypted here only when no record is outstanding and
+   something is staged; RECORD-LAYER-FRAME-NEXT-RECORD states the order.  A
+   fragment of the caller's submission is at most the smaller of
+   MAX-SEND-FRAGMENT and the layer's MAX-OUT-PLAINTEXT budget.  To ask whether
+   anything is owed without framing, use RECORD-LAYER-READINESS or
+   RECORD-LAYER-OUTPUT-PENDING-P.
 
    The vector belongs to the layer and its contents must not be modified.  It is
    the only copy of that ciphertext there will ever be, because encryption is
@@ -837,17 +1012,57 @@
    Five while the layer is between records or part way through a header, and
    the remainder of the body once the header has arrived.
 
-   Zero says do not offer anything yet, for one of two reasons: the layer is
-   still holding a finished result nobody has taken, or the caller has already
-   said the transport is at end of file.  A feed made anyway would consume
-   nothing, so this count and the feed agree about what the layer will take."
+   Zero says do not offer anything, for one of three reasons: the layer is
+   still holding a finished result nobody has taken, the caller has already
+   said the transport is at end of file, or the layer has failed.  A feed made
+   anyway would consume nothing, so this count and the feed agree about what
+   the layer will take."
   (declare (type record-layer layer))
-  (cond ((record-layer-in-eof layer) 0)
+  (cond ((record-layer-failed-p layer) 0)
+        ((record-layer-in-eof layer) 0)
         ((record-layer-inbound-held-p layer) 0)
         ((eq (record-layer-in-phase layer) :body)
          (- (record-layer-in-length layer)
             (record-layer-in-body-filled layer)))
         (t (- 5 (record-layer-in-header-seen layer)))))
+
+(defun record-layer-readiness (layer)
+  "What LAYER wants from its driver now, as a fresh list of keywords.  Frames
+   nothing, encrypts nothing, and spends no sequence number.
+
+   :NEEDS-READ    not at end of file, not failed, nothing held, and the feed
+                  takes more ciphertext.
+   :NEEDS-WRITE   a framed record is not fully acknowledged, or a submission,
+                  alert, or staged record has plaintext still to frame.
+   :ESTABLISHED   no fault raised and no close completed.
+   :CLOSED        reported alone: end of file with nothing owed, or
+                  close_notify staged and fully drained.
+   :FAILED        a protocol fault was raised from a fed path or a fatal alert
+                  staged.  Accompanied by :NEEDS-WRITE while anything is owed.
+   :NEEDS-TASK    not reported by this version.  It names work outstanding that
+                  is not I/O: run it off the loop, then call RECORD-LAYER-READINESS
+                  again.
+
+   An empty interest set is not an idle connection.  While a finished result is
+   held the report is (:ESTABLISHED) alone, and RECORD-LAYER-MESSAGE-AVAILABLE-P
+   and RECORD-LAYER-PLAINTEXT-AVAILABLE report what is held.  Sleep only when the
+   report holds no interest and nothing is held.  Results held at :CLOSED or
+   :FAILED stay takeable."
+  (declare (type record-layer layer))
+  (let ((owed (record-layer-output-pending-p layer)))
+    (cond ((record-layer-failed-p layer)
+           (if owed (list :failed :needs-write) (list :failed)))
+          ((and (not owed)
+                (or (record-layer-in-eof layer)
+                    (record-layer-close-staged-p layer)))
+           (list :closed))
+          (t
+           (let ((report (list :established)))
+             (when owed
+               (push :needs-write report))
+             (when (plusp (record-layer-input-wanted layer))
+               (push :needs-read report))
+             report)))))
 
 (defun record-layer-begin-inbound-body (layer)
   "Vet the header LAYER has just finished reading and make room for the body it
@@ -856,16 +1071,16 @@
    The checks are the ones READ-TLS-RECORD makes, with the layer's own inbound
    ciphertext budget applied on top of the protocol ceiling, and they run before
    any room is made so nothing is buffered on behalf of a peer that has already
-   broken the framing.  The content type range is what rejects an SSLv2 record
+   sent an invalid header.  The content type range is what rejects an SSLv2 record
    whose first octet has its high bit set, which would otherwise declare a
    length the layer would sit and wait for.
 
-   No alert is written.  This path has no stream to write one to, and the
-   caller that owns the socket is the party that can send one.
+   No alert is written.  This path has no stream to write one to; the caller
+   that owns the socket stages one with RECORD-LAYER-STAGE-ALERT.
 
-   A rejection leaves the cursors on the header that caused it, so a caller that
-   feeds on regardless meets the same refusal rather than a different fault
-   further downstream."
+   A rejection reached through RECORD-LAYER-FEED-CIPHERTEXT fails the layer,
+   which abandons the record and refuses further octets, so no part of a record
+   with a rejected header reaches a reader."
   (declare (type record-layer layer))
   (let ((content-type (record-layer-in-content-type layer))
         (length (record-layer-in-length layer))
@@ -1002,7 +1217,12 @@
    this time round, takes nothing, and changes nothing; only
    RECORD-LAYER-NOTE-TRANSPORT-EOF says the peer is finished.  Offering octets
    after that has been said is a caller error, because there is no way for them
-   to have arrived."
+   to have arrived.
+
+   A protocol fault found while reading a record fails the layer before the
+   condition reaches any handler, and abandons the partly read record.  Once the
+   layer has failed, octets offered signal TLS-RECORD-LAYER-ENDED, and an empty
+   hand-over takes nothing."
   (declare (type record-layer layer)
            (type octet-vector data))
   (unless (<= 0 start end (length data))
@@ -1011,44 +1231,50 @@
   (when (and (record-layer-in-eof layer) (< start end))
     (error "record-layer-feed-ciphertext: ~D octet~:P offered after the transport was declared closed."
            (- end start)))
-  (if (record-layer-inbound-held-p layer)
+  (when (and (record-layer-failed-p layer) (< start end))
+    (error 'tls-record-layer-ended :operation :feed :cause :failed))
+  (if (or (record-layer-failed-p layer)
+          (record-layer-inbound-held-p layer))
       0
-      (let ((from start))
-        (declare (type fixnum from))
-        (when (eq (record-layer-in-phase layer) :idle)
-          (setf (record-layer-in-phase layer) :header
-                (record-layer-in-header layer) 0
-                (record-layer-in-header-seen layer) 0))
-        (when (eq (record-layer-in-phase layer) :header)
-          ;; Each octet is placed at the bit position it occupies in the packed
-          ;; header, rather than shifted in from the right, so the content type
-          ;; and the legacy version can be read off a header that is not
-          ;; complete yet.
-          (loop while (and (< from end)
-                           (< (record-layer-in-header-seen layer) 5))
-                do (let ((seen (record-layer-in-header-seen layer)))
-                     (declare (type fixnum seen))
-                     (setf (record-layer-in-header layer)
-                           (logior (record-layer-in-header layer)
-                                   (ash (aref data from) (* 8 (- 4 seen))))
-                           (record-layer-in-header-seen layer) (1+ seen))
-                     (incf from)))
-          (when (= 5 (record-layer-in-header-seen layer))
-            (record-layer-begin-inbound-body layer)))
-        (when (eq (record-layer-in-phase layer) :body)
-          (let* ((filled (record-layer-in-body-filled layer))
-                 (length (record-layer-in-length layer))
-                 (take (min (- length filled) (- end from))))
-            (declare (type fixnum filled length take))
-            (when (plusp take)
-              (replace (record-layer-in-body layer) data
-                       :start1 filled :end1 (+ filled take)
-                       :start2 from :end2 (+ from take))
-              (setf (record-layer-in-body-filled layer) (+ filled take))
-              (incf from take))
-            (when (= (record-layer-in-body-filled layer) length)
-              (record-layer-complete-inbound-record layer))))
-        (- from start))))
+      (handler-bind ((tls-error (lambda (condition)
+                                  (declare (ignore condition))
+                                  (record-layer-fail layer))))
+        (let ((from start))
+          (declare (type fixnum from))
+          (when (eq (record-layer-in-phase layer) :idle)
+            (setf (record-layer-in-phase layer) :header
+                  (record-layer-in-header layer) 0
+                  (record-layer-in-header-seen layer) 0))
+          (when (eq (record-layer-in-phase layer) :header)
+            ;; Each octet is placed at the bit position it occupies in the packed
+            ;; header, rather than shifted in from the right, so the content type
+            ;; and the legacy version can be read off a header that is not
+            ;; complete yet.
+            (loop while (and (< from end)
+                             (< (record-layer-in-header-seen layer) 5))
+                  do (let ((seen (record-layer-in-header-seen layer)))
+                       (declare (type fixnum seen))
+                       (setf (record-layer-in-header layer)
+                             (logior (record-layer-in-header layer)
+                                     (ash (aref data from) (* 8 (- 4 seen))))
+                             (record-layer-in-header-seen layer) (1+ seen))
+                       (incf from)))
+            (when (= 5 (record-layer-in-header-seen layer))
+              (record-layer-begin-inbound-body layer)))
+          (when (eq (record-layer-in-phase layer) :body)
+            (let* ((filled (record-layer-in-body-filled layer))
+                   (length (record-layer-in-length layer))
+                   (take (min (- length filled) (- end from))))
+              (declare (type fixnum filled length take))
+              (when (plusp take)
+                (replace (record-layer-in-body layer) data
+                         :start1 filled :end1 (+ filled take)
+                         :start2 from :end2 (+ from take))
+                (setf (record-layer-in-body-filled layer) (+ filled take))
+                (incf from take))
+              (when (= (record-layer-in-body-filled layer) length)
+                (record-layer-complete-inbound-record layer))))
+          (- from start)))))
 
 (defun record-layer-take-message (layer)
   "The finished record LAYER is holding that is not application data, as
@@ -1087,25 +1313,31 @@
    At a record boundary the close is just the end of the octet stream and this
    returns.  Whether the peer ended things properly is a question about
    close_notify and is settled above the record layer.  Part way through a
-   record it is a truncation and TLS-DECODE-ERROR is signalled, naming what the
-   record still needed.  The flag is set before that, so a caller that handles
-   the error still finds a layer that knows the transport is gone."
+   record it is a truncation and TLS-INCOMPLETE-RECORD-ERROR is signalled,
+   naming what the record still needed.  The flag is set before that, and the
+   truncation fails the layer and abandons the partial record, so a caller that
+   handles the error finds the end of file flag set and a readiness report
+   carrying :FAILED."
   (declare (type record-layer layer))
   (setf (record-layer-in-eof layer) t)
   (when (record-layer-input-pending-p layer)
-    (let ((body-phase (eq (record-layer-in-phase layer) :body)))
-      (error 'tls-incomplete-record-error
-             :message (format nil "Truncated record: transport closed with ~D octet~:P of the ~A outstanding"
-                              (if body-phase
-                                  (- (record-layer-in-length layer)
-                                     (record-layer-in-body-filled layer))
-                                  (- 5 (record-layer-in-header-seen layer)))
-                              (if body-phase "body" "header"))
-             :part (if body-phase :fragment :header)
-             :expected (if body-phase (record-layer-in-length layer) 5)
-             :received (if body-phase
-                           (record-layer-in-body-filled layer)
-                           (record-layer-in-header-seen layer)))))
+    (let* ((body-phase (eq (record-layer-in-phase layer) :body))
+           (truncation
+             (make-condition
+              'tls-incomplete-record-error
+              :message (format nil "Truncated record: transport closed with ~D octet~:P of the ~A outstanding"
+                               (if body-phase
+                                   (- (record-layer-in-length layer)
+                                      (record-layer-in-body-filled layer))
+                                   (- 5 (record-layer-in-header-seen layer)))
+                               (if body-phase "body" "header"))
+              :part (if body-phase :fragment :header)
+              :expected (if body-phase (record-layer-in-length layer) 5)
+              :received (if body-phase
+                            (record-layer-in-body-filled layer)
+                            (record-layer-in-header-seen layer)))))
+      (record-layer-fail layer)
+      (error truncation)))
   (values))
 
 ;;;; Alert Processing

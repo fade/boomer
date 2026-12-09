@@ -996,8 +996,10 @@
    made.  External visibility is the promise.
 
    The check has a control, because an assertion that only ever looks at names
-   we intend to publish would pass whatever the package did.  Three names are
-   deliberately withheld and are asserted to stay withheld.  Chief among them is
+   we intend to publish would pass whatever the package did.  The withheld names
+   are asserted to stay withheld: the transport and key material reachable from
+   a layer, the queue the layer stages its own records in, and others.  Among
+   them is
    RECORD-LAYER-INBOUND-HELD-P, which answers nothing a caller cannot get from
    RECORD-LAYER-MESSAGE-AVAILABLE-P together with a zero return from
    RECORD-LAYER-TAKE-PLAINTEXT."
@@ -1013,6 +1015,13 @@
                     "RECORD-LAYER-PENDING-OUTPUT"
                     "RECORD-LAYER-ACK-OUTPUT"
                     "ADOPT-RECORD-LAYER-FROM-TLS-STREAM"
+                    ;; What the driver asks before arming interest, and the
+                    ;; alert it stages through the layer's own queue.
+                    "RECORD-LAYER-READINESS"
+                    "RECORD-LAYER-STAGE-ALERT"
+                    "RECORD-LAYER-OUTPUT-PENDING-P"
+                    "RECORD-LAYER-OUTPUT-REMAINING"
+                    "RECORD-LAYER-TRANSPORT-EOF-P"
                     ;; Whether the stream that was handed over still owns
                     ;; anything.
                     "TLS-STREAM-SPENT-P"
@@ -1029,6 +1038,9 @@
                     "TLS-OUTPUT-ACK-OVERRUN-ACKNOWLEDGED"
                     "TLS-OUTPUT-ACK-OVERRUN-OUTSTANDING"
                     "TLS-STREAM-SPENT-OPERATION"
+                    "TLS-RECORD-LAYER-ENDED"
+                    "TLS-RECORD-LAYER-ENDED-OPERATION"
+                    "TLS-RECORD-LAYER-ENDED-CAUSE"
                     ;; The content types the engine returns and accepts.
                     "+CONTENT-TYPE-CHANGE-CIPHER-SPEC+"
                     "+CONTENT-TYPE-ALERT+"
@@ -1040,7 +1052,17 @@
                     "+ALERT-LEVEL-FATAL+"))
         (withheld '("RECORD-LAYER-INBOUND-HELD-P"
                     "ADOPT-RECORD-LAYER"
-                    "+CONTENT-TYPE-INVALID+"))
+                    "+CONTENT-TYPE-INVALID+"
+                    ;; The layer's queue for records it generates itself; a
+                    ;; caller staging there would bypass the one-at-a-time
+                    ;; refusal on its own submissions.
+                    "RECORD-LAYER-STAGE-RECORD"
+                    ;; The transport, and the key material: a cipher built
+                    ;; from keys, and the two live ciphers.
+                    "RECORD-LAYER-STREAM"
+                    "RECORD-LAYER-INSTALL-KEYS"
+                    "RECORD-LAYER-READ-CIPHER"
+                    "RECORD-LAYER-WRITE-CIPHER"))
         (not-public '())
         (leaked '())
         (absent '()))
@@ -1211,6 +1233,359 @@
       (is (eql 4 (boomer:tls-incomplete-record-error-received e))))
     (when e
       (is (search "Truncated record" (boomer:tls-error-message e))))))
+
+;;;; Readiness, and the records the layer stages for itself
+
+(defun readiness-equal (layer expected)
+  "True when the readiness report of LAYER holds exactly the keywords in
+   EXPECTED, each of them once."
+  (let ((report (boomer::record-layer-readiness layer)))
+    (and (= (length report) (length (remove-duplicates report)))
+         (null (set-exclusive-or report expected)))))
+
+(defun unencrypted-records (records)
+  "Each unencrypted record in RECORDS as (CONTENT-TYPE . BODY)."
+  (mapcar (lambda (record) (cons (aref record 0) (subseq record 5))) records))
+
+(test readiness-reports-write-interest-without-framing-a-record
+  "Readiness reports staged output as write interest and frames nothing, so the
+   write sequence number stays where it was.
+
+   The control is the framing verb on the same layer: its first call spends a
+   sequence number, and asking again without an acknowledgement returns the
+   identical record and spends nothing more."
+  (let ((layer (outbound-layer (outbound-cipher) :max-send-fragment 16)))
+    (is (readiness-equal layer '(:established :needs-read))
+        "An idle layer wants ciphertext in and has nothing to send")
+    (boomer::record-layer-submit-plaintext
+     layer boomer::+content-type-application-data+ (counting-payload 40))
+    (dotimes (i 3)
+      (is (readiness-equal layer '(:established :needs-read :needs-write))
+          "Staged plaintext is write interest"))
+    (is (zerop (outbound-sequence-number layer))
+        "Three readiness reports frame nothing")
+    (let ((record (boomer::record-layer-pending-output layer)))
+      (is (= 1 (outbound-sequence-number layer))
+          "The framing verb spends a sequence number on its first call")
+      (is (eq record (boomer::record-layer-pending-output layer))
+          "A second unacknowledged framing call returns the identical record")
+      (is (= 1 (outbound-sequence-number layer))
+          "A second unacknowledged framing call spends no sequence number")
+      (is (readiness-equal layer '(:established :needs-read :needs-write))
+          "A framed record not yet acknowledged is write interest")
+      (is (= 1 (outbound-sequence-number layer))
+          "Reporting a framed record as write interest frames nothing"))))
+
+(test readiness-tells-end-of-file-from-a-held-result
+  "Input wanted is zero both while a finished result is held and once the
+   transport is at end of file, and readiness reports the two differently.  End
+   of file with output still owed is not closed until that output drains.
+
+   The control is the reading between records, before either, which wants
+   input."
+  (let ((wire (record-octets boomer::+content-type-handshake+ (counting-payload 6))))
+    (let ((layer (inbound-layer)))
+      (is (= 5 (boomer::record-layer-input-wanted layer)))
+      (is (readiness-equal layer '(:established :needs-read))
+          "Between records the layer wants ciphertext")
+      (feed-record layer wire 64)
+      (is (zerop (boomer::record-layer-input-wanted layer)))
+      (is (readiness-equal layer '(:established))
+          "A held result is an established connection with no interest")
+      (taken-message layer)
+      (boomer::record-layer-note-transport-eof layer)
+      (is (zerop (boomer::record-layer-input-wanted layer)))
+      (is (readiness-equal layer '(:closed))
+          "End of file with nothing owed is closed, and closed alone"))
+    (let ((layer (outbound-layer (outbound-cipher))))
+      (boomer::record-layer-submit-plaintext
+       layer boomer::+content-type-application-data+ (counting-payload 4))
+      (boomer::record-layer-note-transport-eof layer)
+      (is (readiness-equal layer '(:established :needs-write))
+          "End of file with output owed is established with write interest")
+      (drain-outbound layer 64)
+      (is (readiness-equal layer '(:closed))
+          "End of file is closed once the owed output has drained"))))
+
+(test readiness-with-a-message-held-names-no-interest
+  "While a finished message is held the report is exactly (:ESTABLISHED): no
+   read interest and no write interest on a connection that is neither idle nor
+   finished.  A driver that sleeps on an empty interest set alone never wakes
+   again; RECORD-LAYER-MESSAGE-AVAILABLE-P reports the held message.
+
+   The control is the same layer once the message is taken, which wants input
+   again."
+  (let ((layer (inbound-layer))
+        (wire (record-octets boomer::+content-type-alert+ (boomer::octet-vector 1 0))))
+    (feed-record layer wire 64)
+    (is (readiness-equal layer '(:established))
+        "A held message leaves no interest at all")
+    (is (boomer::record-layer-message-available-p layer)
+        "A held message is reported available until it is taken")
+    (is (zerop (boomer::record-layer-feed-ciphertext layer wire))
+        "The feed takes nothing while a message is held")
+    (is (equalp (boomer::octet-vector 1 0) (taken-message layer)))
+    (is (readiness-equal layer '(:established :needs-read))
+        "Taking it restores read interest")))
+
+(test fatal-alert-staged-mid-drain-follows-the-framed-record
+  "A fatal alert staged while a record is half sent leaves every octet of that
+   record as it was handed out, and goes onto the wire directly after it, ahead
+   of the rest of the submission.
+
+   The control is the same sequence without the alert, where the remaining
+   records of the submission follow instead."
+  (let ((layer (outbound-layer (outbound-cipher) :max-send-fragment 16)))
+    (boomer::record-layer-submit-plaintext
+     layer boomer::+content-type-application-data+ (counting-payload 40))
+    (let* ((record (boomer::record-layer-pending-output layer))
+           (framed (copy-seq record)))
+      (boomer::record-layer-ack-output layer 7)
+      (is (= 24 (boomer::record-layer-stage-alert
+                 layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+))
+          "Staging returns the 24 submitted octets that were never framed")
+      (is (equalp framed record)
+          "Staging changes no octet of the record already handed out")
+      (is (= 1 (outbound-sequence-number layer))
+          "Staging a fatal alert frames no record")
+      (multiple-value-bind (again from to) (boomer::record-layer-pending-output layer)
+        (is (eq record again)
+            "The half-sent record is still the one on offer")
+        (is (= 7 from)
+            "The half-sent record resumes where the transport stopped")
+        (is (= (length framed) to)))
+      (multiple-value-bind (received records) (drain-outbound layer 5)
+        (is (= 2 (length records))
+            "The half-sent record and the alert go out, and nothing of the tail")
+        (is (= 2 (outbound-sequence-number layer)))
+        (is (equalp framed (first records))
+            "The record on the wire is byte-identical to the one handed out")
+        (is (equalp (concatenate '(vector (unsigned-byte 8))
+                                 (subseq framed 7) (second records))
+                    received)
+            "The transport receives the rest of that record, then the alert"))))
+  (let ((layer (outbound-layer (outbound-cipher) :max-send-fragment 16)))
+    (boomer::record-layer-submit-plaintext
+     layer boomer::+content-type-application-data+ (counting-payload 40))
+    (boomer::record-layer-pending-output layer)
+    (boomer::record-layer-ack-output layer 7)
+    (multiple-value-bind (received records) (drain-outbound layer 5)
+      (declare (ignore received))
+      (is (= 3 (length records))
+          "Without the alert the three records of the submission go out")
+      (is (= 3 (outbound-sequence-number layer))))))
+
+(test warning-alert-queues-behind-a-submission-and-a-fatal-alert-precedes-both
+  "Framing order.  A warning alert staged while a submission drains goes out
+   after the submission, and a record the layer stages after the warning goes
+   out after the warning.
+
+   The control is a second layer staged the same way with a fatal alert staged
+   last: it goes out directly after the half-sent record, ahead of both, and
+   neither the rest of the submission nor the queue reaches the wire.  The
+   records are unencrypted so their content types are visible."
+  (let ((payload (counting-payload 6))
+        (own (boomer::octet-vector 24 0 0 1 0)))
+    (flet ((staged-layer ()
+             (let ((layer (boomer::make-record-layer nil :max-send-fragment 5)))
+               (boomer::record-layer-submit-plaintext
+                layer boomer::+content-type-handshake+ payload)
+               (boomer::record-layer-pending-output layer)
+               (boomer::record-layer-ack-output layer 2)
+               (is (zerop (boomer::record-layer-stage-alert
+                           layer boomer:+alert-level-warning+
+                           boomer:+alert-user-canceled+))
+                   "A warning alert discards nothing")
+               (boomer::record-layer-stage-record
+                layer boomer::+content-type-handshake+ own)
+               layer)))
+      (let ((layer (staged-layer)))
+        (is (equalp (list (cons 22 (subseq payload 0 5))
+                          (cons 22 (subseq payload 5 6))
+                          (cons 21 (boomer::octet-vector 1 90))
+                          (cons 22 own))
+                    (unencrypted-records (nth-value 1 (drain-outbound layer 3))))
+            "Submission, then the warning alert, then the layer's own record"))
+      (let ((layer (staged-layer)))
+        (is (= 1 (boomer::record-layer-stage-alert
+                  layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+))
+            "The fatal alert discards the one submitted octet never framed")
+        (is (equalp (list (cons 22 (subseq payload 0 5))
+                          (cons 21 (boomer::octet-vector 2 80)))
+                    (unencrypted-records (nth-value 1 (drain-outbound layer 3))))
+            "The half-sent record, then the fatal alert, and nothing else")))))
+
+(test fatal-alert-reports-the-submission-octets-it-discarded
+  "The count a fatal alert returns is the number of submitted octets never
+   framed, taken at three points: before any record, after one record of three,
+   and after the whole submission.  Framed octets are never counted, because
+   they are already owed to the peer."
+  (dolist (point '((0 . 40) (1 . 24) (3 . 0)))
+    (destructuring-bind (framed . expected) point
+      (let ((layer (outbound-layer (outbound-cipher) :max-send-fragment 16)))
+        (boomer::record-layer-submit-plaintext
+         layer boomer::+content-type-application-data+ (counting-payload 40))
+        (dotimes (i framed)
+          (multiple-value-bind (record start end)
+              (boomer::record-layer-pending-output layer)
+            (declare (ignore record))
+            (boomer::record-layer-ack-output layer (- end start))))
+        (is (= expected (boomer::record-layer-stage-alert
+                         layer boomer:+alert-level-fatal+
+                         boomer:+alert-internal-error+))
+            "~D record~:P framed: ~D octets discarded" framed expected)
+        (drain-outbound layer 64)
+        (is (= (1+ framed) (outbound-sequence-number layer))
+            "After ~D record~:P and a fatal alert, only the alert is framed" framed)))))
+
+(test record-layer-refuses-work-after-failure
+  "Once a fatal alert is staged the layer refuses further submissions and any
+   second alert.  The same holds after a fed record raises a fault: the feed
+   refuses further octets, and the fatal alert of the driver is accepted exactly
+   once.
+
+   The control is a layer that has not failed, which takes the same submission."
+  (let ((layer (outbound-layer (outbound-cipher))))
+    (boomer::record-layer-stage-alert
+     layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+)
+    (signals boomer::tls-record-layer-ended
+      (boomer::record-layer-submit-plaintext
+       layer boomer::+content-type-application-data+ (counting-payload 4)))
+    (signals boomer::tls-record-layer-ended
+      (boomer::record-layer-stage-alert
+       layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+))
+    (signals boomer::tls-record-layer-ended
+      (boomer::record-layer-stage-alert
+       layer boomer:+alert-level-warning+ boomer:+alert-user-canceled+))
+    (is (= 1 (length (nth-value 1 (drain-outbound layer 64))))
+        "Only the one accepted alert reaches the wire"))
+  (let ((layer (inbound-layer)))
+    (signals boomer:tls-decode-error
+      (boomer::record-layer-feed-ciphertext layer (record-octets 99 (counting-payload 3))))
+    (is (readiness-equal layer '(:failed))
+        "A fed fault is reported as failed, with nothing yet owed")
+    (let ((refusal (handler-case
+                       (boomer::record-layer-submit-plaintext
+                        layer boomer::+content-type-application-data+
+                        (counting-payload 4))
+                     (error (condition) condition))))
+      (is (typep refusal 'boomer::tls-record-layer-ended)
+          "A submission after the fault is refused")
+      (is (typep refusal 'boomer:tls-record-error)
+          "The refusal after a fault is a TLS-RECORD-ERROR")
+      (when (typep refusal 'boomer::tls-record-layer-ended)
+        (is (eq :submit (boomer::tls-record-layer-ended-operation refusal)))
+        (is (eq :failed (boomer::tls-record-layer-ended-cause refusal)))))
+    (signals boomer::tls-record-layer-ended
+      (boomer::record-layer-feed-ciphertext layer (counting-payload 4)))
+    (is (zerop (boomer::record-layer-feed-ciphertext layer (counting-payload 0)))
+        "An empty hand-over is still answered, and takes nothing")
+    (is (zerop (boomer::record-layer-input-wanted layer))
+        "A failed layer wants no input")
+    (is (zerop (boomer::record-layer-stage-alert
+                layer boomer:+alert-level-fatal+ boomer:+alert-decode-error+))
+        "The fatal alert of the driver is accepted")
+    (is (readiness-equal layer '(:failed :needs-write)))
+    (signals boomer::tls-record-layer-ended
+      (boomer::record-layer-stage-alert
+       layer boomer:+alert-level-fatal+ boomer:+alert-decode-error+)))
+  (let ((layer (outbound-layer (outbound-cipher))))
+    (is (= 4 (boomer::record-layer-submit-plaintext
+              layer boomer::+content-type-application-data+ (counting-payload 4)))
+        "A layer that has not failed takes the same submission")))
+
+(test failed-state-keeps-write-interest-until-the-alert-drains
+  "From the moment a fatal alert is staged the report carries :FAILED with
+   :NEEDS-WRITE, through partial acknowledgements of the alert record, and
+   drops :NEEDS-WRITE only when the last octet is acknowledged.
+
+   The control is the reading one octet before the end."
+  (let ((layer (outbound-layer (outbound-cipher))))
+    (boomer::record-layer-stage-alert
+     layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+)
+    (is (readiness-equal layer '(:failed :needs-write))
+        "A staged fatal alert is write interest before it is framed")
+    (multiple-value-bind (record start end) (boomer::record-layer-pending-output layer)
+      (declare (ignore record start))
+      (boomer::record-layer-ack-output layer 3)
+      (is (readiness-equal layer '(:failed :needs-write))
+          "Part of the alert out is still write interest")
+      (boomer::record-layer-ack-output layer (- end 4))
+      (is (readiness-equal layer '(:failed :needs-write))
+          "One octet short of the end the alert is still write interest")
+      (boomer::record-layer-ack-output layer 1)
+      (is (readiness-equal layer '(:failed))
+          "With the alert drained, failed stands alone")
+      (is (null (boomer::record-layer-pending-output layer))
+          "A drained fatal alert leaves nothing to send"))))
+
+(test fed-fault-reports-failed-before-the-driver-catches-it
+  "A protocol fault raised by the feed sets the failed state as it is signalled,
+   so a handler that runs before any unwind already reads :FAILED, and the
+   partly read record is abandoned.  Truncation reported by the end of file verb
+   does the same.
+
+   The control is a caller error in the arguments of the feed, which is not a
+   protocol fault and leaves the layer established."
+  (let ((layer (inbound-layer))
+        (seen nil))
+    (handler-case
+        (handler-bind ((boomer:tls-error
+                         (lambda (condition)
+                           (declare (ignore condition))
+                           (setf seen (boomer::record-layer-readiness layer)))))
+          (boomer::record-layer-feed-ciphertext
+           layer (record-octets 99 (counting-payload 3))))
+      (boomer:tls-error () nil))
+    (is (member :failed seen)
+        "A handler reads :FAILED before the stack unwinds")
+    (is (not (member :established seen))
+        "A handler reads no :ESTABLISHED before the stack unwinds")
+    (is (not (boomer::record-layer-input-pending-p layer))
+        "The partly read record is abandoned"))
+  (let ((layer (inbound-layer)))
+    (boomer::record-layer-feed-ciphertext
+     layer (record-octets boomer::+content-type-handshake+ (counting-payload 9))
+     :start 0 :end 7)
+    (handler-case (boomer::record-layer-note-transport-eof layer)
+      (boomer:tls-decode-error () nil))
+    (is (readiness-equal layer '(:failed))
+        "A truncated record at end of file is a failure"))
+  (let ((layer (inbound-layer)))
+    (signals error
+      (boomer::record-layer-feed-ciphertext layer (counting-payload 4) :start 3 :end 9))
+    (is (readiness-equal layer '(:established :needs-read))
+        "A span outside the buffer is a caller error, not a protocol fault")))
+
+(test clean-close-reports-closed-once-close-notify-has-drained
+  "A staged close_notify is write interest until its last octet is
+   acknowledged, then the report is exactly (:CLOSED).  A submission after the
+   close is staged is refused, because it would follow the close onto the wire.
+
+   The control is the reading one octet before the alert drains, which is still
+   established."
+  (let ((layer (outbound-layer (outbound-cipher))))
+    (is (zerop (boomer::record-layer-stage-alert
+                layer boomer:+alert-level-warning+ boomer:+alert-close-notify+)))
+    (is (readiness-equal layer '(:established :needs-read :needs-write))
+        "A staged close is write interest on an established connection")
+    (let ((refusal (handler-case
+                       (boomer::record-layer-submit-plaintext
+                        layer boomer::+content-type-application-data+
+                        (counting-payload 4))
+                     (error (condition) condition))))
+      (is (typep refusal 'boomer::tls-record-layer-ended)
+          "A submission after the close is refused")
+      (when (typep refusal 'boomer::tls-record-layer-ended)
+        (is (eq :close-notify (boomer::tls-record-layer-ended-cause refusal)))))
+    (multiple-value-bind (record start end) (boomer::record-layer-pending-output layer)
+      (declare (ignore record start))
+      (boomer::record-layer-ack-output layer (1- end))
+      (is (readiness-equal layer '(:established :needs-read :needs-write))
+          "One octet short of the end the close is still owed")
+      (boomer::record-layer-ack-output layer 1))
+    (is (readiness-equal layer '(:closed))
+        "With close_notify drained the connection is closed")))
 
 (defun run-record-tests ()
   "Run all record layer tests."

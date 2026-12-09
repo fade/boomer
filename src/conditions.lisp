@@ -302,6 +302,31 @@
    The count decides where a resumed record continues from, so a wrong one either
    repeats ciphertext or skips it; both reach the peer as a corrupt record."))
 
+(define-condition tls-record-layer-ended (tls-record-error)
+  ((operation :initarg :operation
+              :initform nil
+              :reader tls-record-layer-ended-operation)
+   (cause :initarg :cause
+          :initform nil
+          :reader tls-record-layer-ended-cause))
+  (:report (lambda (condition stream)
+             (format stream
+                     "TLS record layer refused ~(~A~): ~A."
+                     (or (tls-record-layer-ended-operation condition)
+                         "the operation")
+                     (case (tls-record-layer-ended-cause condition)
+                       (:failed "the connection has failed")
+                       (:close-notify "close_notify has been staged")
+                       (t "the connection has ended")))))
+  (:documentation "An operation was attempted in a direction the record layer has ended.
+
+   OPERATION is :SUBMIT, :FEED, :ALERT, or :STAGE-RECORD.  CAUSE is :FAILED once
+   a protocol fault was raised or a fatal alert staged, which ends both
+   directions, or :CLOSE-NOTIFY once close_notify was staged, which ends the
+   outbound direction.  The refusal keeps a payload from following a fatal
+   alert or a close onto the wire.  The count RECORD-LAYER-STAGE-ALERT returns
+   for a fatal alert is the only account of the submitted octets it discarded."))
+
 ;;;; Stream Ownership Errors
 
 (define-condition tls-stream-spent (tls-error)

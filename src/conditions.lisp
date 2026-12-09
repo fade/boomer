@@ -320,7 +320,8 @@
                        (t "the connection has ended")))))
   (:documentation "An operation was attempted in a direction the record layer has ended.
 
-   OPERATION is :SUBMIT, :FEED, :ALERT, or :STAGE-RECORD.  CAUSE is :FAILED once
+   OPERATION is :SUBMIT, :FEED, :ALERT, :STAGE-RECORD, or :KEY-UPDATE.  CAUSE
+   is :FAILED once
    a protocol fault was raised or a fatal alert staged, which ends both
    directions, or :CLOSE-NOTIFY once close_notify was staged, which ends the
    outbound direction.  The refusal keeps a payload from following a fatal
@@ -342,16 +343,19 @@
                      (case (tls-record-flood-kind condition)
                        (:empty-records "empty application-data records")
                        (:alerts "alert records")
+                       (:key-updates "KeyUpdate messages")
                        (t "records")))))
   (:documentation "Fed input exceeded one of the record layer's flood caps.
 
-   KIND is :EMPTY-RECORDS for application-data records carrying no octets, or
-   :ALERTS for alert records of any level, each counted with no non-empty
-   application data between them.  LIMIT is the
-   cap that was exceeded: that many units were served and the next is refused.
-   A non-empty application-data record restarts both counts.  Signalled from
-   RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the time a handler
-   runs."))
+   KIND names what was counted, each with no non-empty application data
+   between them:
+     :EMPTY-RECORDS, application-data records carrying no octets;
+     :ALERTS, alert records of any level;
+     :KEY-UPDATES, KeyUpdate messages.
+   LIMIT is the cap that was exceeded: that many units were served and the next
+   is refused.  A non-empty application-data record restarts all three counts.
+   Signalled from RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the
+   time a handler runs."))
 
 (define-condition tls-post-handshake-unserviced (tls-record-error)
   ((message-type :initarg :message-type
@@ -364,10 +368,27 @@
                      (tls-post-handshake-unserviced-message-type condition))))
   (:documentation "A fed post-handshake message is legal, and the record layer cannot
    act on it.  MESSAGE-TYPE is the handshake message type.  Signalled for a
-   KeyUpdate: the peer changes keys on sending one, so no later record from it
-   authenticates under the keys the layer holds.  Signalled from
+   KeyUpdate received by a layer holding no read traffic secret: the peer
+   changes keys on sending one, and without that secret the layer cannot
+   derive the next keys, so no later record from the peer authenticates.
+   Signalled from
    RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the time a handler
    runs."))
+
+(define-condition tls-key-update-request-invalid (tls-record-error)
+  ((request-update :initarg :request-update
+                   :initform nil
+                   :reader tls-key-update-request-invalid-request-update))
+  (:report (lambda (condition stream)
+             (format stream
+                     "TLS KeyUpdate refused: request_update ~D is neither ~
+                      update_not_requested (0) nor update_requested (1)."
+                     (tls-key-update-request-invalid-request-update condition))))
+  (:documentation "A fed KeyUpdate carries a request_update value other than 0 or 1.
+   RFC 8446 Section 4.6.3 requires a fatal illegal_parameter alert for it.
+   REQUEST-UPDATE is the value received.  Signalled from
+   RECORD-LAYER-FEED-CIPHERTEXT before any key changes, so the layer has failed
+   by the time a handler runs."))
 
 (define-condition tls-record-layer-misuse (simple-error)
   ()

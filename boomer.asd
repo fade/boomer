@@ -133,6 +133,7 @@
                              (:file "crypto-tests")
                              (:file "ml-dsa-tests")
                              (:file "record-tests")
+                             (:file "key-update-tests")
                              (:file "handshake-tests")
                              (:file "certificate-tests")
                              (:file "der-bounds-tests")

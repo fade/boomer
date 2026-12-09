@@ -161,6 +161,9 @@
    ;; Record engine: how many NewSessionTickets a layer has cached
    #:record-layer-tickets-cached
 
+   ;; Record engine: a KeyUpdate the driver initiates
+   #:record-layer-request-key-update
+
    ;; Record engine: what is left of a stream that has been handed over
    #:tls-stream-spent-p
 

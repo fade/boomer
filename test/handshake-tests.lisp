@@ -1088,6 +1088,215 @@
         (is (null (boomer:tls-error-client-cipher-suites e)))
         (is (eq :wait-client-hello (boomer:tls-error-handshake-state e)))))))
 
+;;;; Handshake data coalesced with client Finished
+;;;;
+;;;; A client driven through the handshake internals sends its final flight
+;;;; (Certificate, CertificateVerify, and Finished, or Finished alone) as one
+;;;; handshake record, optionally followed by excess octets in the same record.
+
+(defun %coalesced-client-flight (stream &key client-certificate client-private-key
+                                              (excess (boomer::make-octet-vector 0)))
+  "Run a client handshake over STREAM, sending the client's final flight of
+   handshake messages as one record whose plaintext ends with the octets
+   EXCESS.  CLIENT-CERTIFICATE and CLIENT-PRIVATE-KEY answer a
+   CertificateRequest.
+   Return (VALUES record flight-types): RECORD is a list of the content type
+   and plaintext of the first record the server sends after the flight, or NIL
+   when none arrives; FLIGHT-TYPES lists the handshake message types the
+   flight record carries ahead of EXCESS."
+  (let* ((rl (boomer::make-record-layer stream))
+         (hs (boomer::make-client-handshake
+              :hostname "localhost"
+              :verify-mode boomer:+verify-none+
+              :client-certificate client-certificate
+              :client-private-key client-private-key
+              :record-layer rl)))
+    (boomer::send-client-hello hs)
+    (let ((raw (boomer::read-raw-handshake-message hs)))
+      (boomer::process-server-hello hs (boomer::parse-handshake-message raw) raw))
+    (boomer::process-encrypted-extensions hs (boomer::read-handshake-message hs))
+    ;; Server flight up to and including its Finished.
+    (loop until (eq (boomer::client-handshake-state hs) :send-finished)
+          do (multiple-value-bind (message raw)
+                 (boomer::read-handshake-message hs :update-transcript nil)
+               (let ((type (boomer::handshake-message-type message)))
+                 (cond ((= type boomer::+handshake-certificate-request+)
+                        (boomer::client-handshake-update-transcript hs raw)
+                        (boomer::process-certificate-request hs message))
+                       ((= type boomer::+handshake-certificate+)
+                        (boomer::client-handshake-update-transcript hs raw)
+                        (boomer::process-certificate hs message))
+                       ((= type boomer::+handshake-certificate-verify+)
+                        (boomer::process-certificate-verify hs message raw))
+                       ((= type boomer::+handshake-finished+)
+                        (boomer::process-server-finished hs message raw))
+                       (t (error "Unexpected server handshake message type ~D" type))))))
+    ;; Build the client flight against a discarding record layer, then take
+    ;; its messages from the transcript and send them in one record.
+    (boomer::record-layer-write-change-cipher-spec rl)
+    (setf (boomer::client-handshake-ccs-sent hs) t)
+    (let ((mark (length (boomer::client-handshake-transcript hs))))
+      (setf (boomer::client-handshake-record-layer hs)
+            (boomer::make-record-layer (make-broadcast-stream)))
+      (boomer::send-client-finished hs)
+      (setf (boomer::client-handshake-record-layer hs) rl)
+      (let ((flight (subseq (boomer::client-handshake-transcript hs) mark)))
+        (boomer::record-layer-write rl boomer::+content-type-handshake+
+                                    (boomer::concat-octet-vectors flight excess))
+        (values (handler-case (multiple-value-list (boomer::record-layer-read rl))
+                  (error () nil))
+                (loop with start = 0
+                      while (< start (length flight))
+                      collect (aref flight start)
+                      do (incf start (+ 4 (boomer::decode-uint24 flight (1+ start))))))))))
+
+(defun %serve-coalesced-flight (&key client-auth excess)
+  "Run a boomer server handshake over loopback against
+   %COALESCED-CLIENT-FLIGHT, which sends EXCESS after its flight when EXCESS
+   is non-NIL.  With CLIENT-AUTH the server requests a client certificate and
+   the client answers with an Ed25519 certificate.
+   Return (VALUES server-outcome record flight-types): SERVER-OUTCOME is the
+   server handshake on success, or the condition the server signalled; RECORD
+   and FLIGHT-TYPES are as %COALESCED-CLIENT-FLIGHT returns them."
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0
+                                          :reuse-address t
+                                          :element-type '(unsigned-byte 8)))
+         (server-outcome nil)
+         (server-thread nil)
+         (client-socket nil))
+    (unwind-protect
+         (progn
+           (setf server-thread
+                 (bt2:make-thread
+                  (lambda ()
+                    (handler-case
+                        (let ((peer (usocket:socket-accept
+                                     listener :element-type '(unsigned-byte 8))))
+                          (unwind-protect
+                               (setf server-outcome
+                                     (boomer::perform-server-handshake
+                                      (boomer::make-record-layer (usocket:socket-stream peer))
+                                      (boomer:load-certificate-chain
+                                       (test-cert-path "resumption-leaf.pem"))
+                                      (boomer:load-private-key
+                                       (test-cert-path "resumption-leaf.key"))
+                                      :verify-mode (if client-auth
+                                                       boomer:+verify-peer+
+                                                       boomer:+verify-none+)))
+                            (handler-case (usocket:socket-close peer)
+                              (error () nil))))
+                      (error (e) (setf server-outcome e))))
+                  :name "coalesced-flight-server"))
+           (setf client-socket
+                 (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
+                                         :element-type '(unsigned-byte 8)))
+           (multiple-value-bind (record flight-types)
+               (let ((certificate-dir (merge-pathnames "test/certs/openssl/"
+                                                       (asdf:system-source-directory :boomer))))
+                 (apply #'%coalesced-client-flight
+                        (usocket:socket-stream client-socket)
+                        (append
+                         (when excess (list :excess excess))
+                         (when client-auth
+                           (list :client-certificate
+                                 (first (boomer:load-certificate-chain
+                                         (merge-pathnames "client-ed25519-cert.pem"
+                                                          certificate-dir)))
+                                 :client-private-key
+                                 (boomer:load-private-key
+                                  (merge-pathnames "client-ed25519-key.pem"
+                                                   certificate-dir)))))))
+             (bt2:join-thread server-thread)
+             (setf server-thread nil)
+             (values server-outcome record flight-types)))
+      ;; Close the client first so a server blocked on a read returns.
+      (when client-socket
+        (handler-case (usocket:socket-close client-socket) (error () nil)))
+      (when server-thread
+        (handler-case (bt2:join-thread server-thread) (error () nil)))
+      (handler-case (usocket:socket-close listener) (error () nil)))))
+
+(defun %describe-flight-outcome (outcome record)
+  "Return a short, key-free description of a server OUTCOME and the first
+   RECORD the client received, for test failure strings."
+  (list :server (typecase outcome
+                  (boomer::server-handshake
+                   (list :handshake (boomer::server-handshake-state outcome)))
+                  (condition
+                   (list (type-of outcome) (princ-to-string outcome)))
+                  (t outcome))
+        :record (when record
+                  (list :content-type (first record)
+                        :first-octets (coerce (subseq (second record) 0
+                                                      (min 2 (length (second record))))
+                                              'list)))))
+
+(test server-refuses-handshake-data-after-client-finished
+  "Handshake octets coalesced after client Finished in the same record make the
+   server signal TLS-HANDSHAKE-ERROR :EXCESS_HANDSHAKE_DATA: in state
+   :WAIT-CLIENT-FINISHED and send a fatal unexpected_message alert, both for a
+   whole KeyUpdate message and for a partial message header."
+  (dolist (excess (list (boomer::octet-vector 24 0 0 1 0)
+                        (boomer::octet-vector 24 0)))
+    (multiple-value-bind (outcome record) (%serve-coalesced-flight :excess excess)
+      (is (typep outcome 'boomer:tls-handshake-error)
+          "Excess ~S after client Finished gives ~S, not a TLS-HANDSHAKE-ERROR"
+          excess (%describe-flight-outcome outcome record))
+      (when (typep outcome 'boomer:tls-error)
+        (is (search ":EXCESS_HANDSHAKE_DATA:" (boomer::tls-error-message outcome))
+            "Condition message ~S does not name :EXCESS_HANDSHAKE_DATA:"
+            (boomer::tls-error-message outcome))
+        (is (eq :wait-client-finished (boomer:tls-error-handshake-state outcome))
+            "Handshake state on excess is ~S, expected :WAIT-CLIENT-FINISHED"
+            (boomer:tls-error-handshake-state outcome)))
+      (is (equalp (list boomer::+content-type-alert+
+                        (boomer::octet-vector boomer::+alert-level-fatal+
+                                              boomer::+alert-unexpected-message+))
+                  record)
+          "Excess ~S after client Finished gives ~S, expected a fatal unexpected_message alert"
+          excess (%describe-flight-outcome outcome record)))))
+
+(test server-accepts-client-finished-alone-in-its-record
+  "A client Finished with nothing after it in its record completes the server
+   handshake, and the server then sends a NewSessionTicket."
+  (multiple-value-bind (outcome record flight-types) (%serve-coalesced-flight)
+    (is (equal (list boomer::+handshake-finished+) flight-types)
+        "Client flight carries message types ~S, expected Finished alone" flight-types)
+    (is (and (typep outcome 'boomer::server-handshake)
+             (eq :connected (boomer::server-handshake-state outcome)))
+        "Clean client Finished gives ~S, expected a connected server handshake"
+        (%describe-flight-outcome outcome record))
+    (is (and record
+             (= boomer::+content-type-handshake+ (first record))
+             (= boomer::+handshake-new-session-ticket+ (aref (second record) 0)))
+        "Clean client Finished gives ~S, expected a NewSessionTicket record"
+        (%describe-flight-outcome outcome record))))
+
+(test server-accepts-client-auth-flight-in-one-record
+  "Client Certificate, CertificateVerify, and Finished coalesced in one record
+   complete a server handshake that requested a client certificate, and the
+   server holds the client certificate."
+  (multiple-value-bind (outcome record flight-types)
+      (%serve-coalesced-flight :client-auth t)
+    (is (equal (list boomer::+handshake-certificate+
+                     boomer::+handshake-certificate-verify+
+                     boomer::+handshake-finished+)
+               flight-types)
+        "Client flight carries message types ~S, expected Certificate, CertificateVerify, and Finished"
+        flight-types)
+    (is (and (typep outcome 'boomer::server-handshake)
+             (eq :connected (boomer::server-handshake-state outcome)))
+        "Coalesced client-auth flight gives ~S, expected a connected server handshake"
+        (%describe-flight-outcome outcome record))
+    (is (and (typep outcome 'boomer::server-handshake)
+             (boomer::server-handshake-peer-certificate outcome))
+        "Server handshake holds no client certificate after a client-auth flight")
+    (is (and record
+             (= boomer::+content-type-handshake+ (first record))
+             (= boomer::+handshake-new-session-ticket+ (aref (second record) 0)))
+        "Coalesced client-auth flight gives ~S, expected a NewSessionTicket record"
+        (%describe-flight-outcome outcome record))))
+
 (defun run-handshake-tests ()
   "Run all handshake tests."
   (run! 'handshake-tests))

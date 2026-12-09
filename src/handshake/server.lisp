@@ -876,7 +876,10 @@
     (setf (server-handshake-state hs) :wait-client-finished)))
 
 (defun process-client-finished (hs message raw-bytes)
-  "Process the client's Finished message."
+  "Process the client's Finished message.
+   When the handshake message buffer still holds octets after it, send a fatal
+   unexpected_message alert and signal TLS-HANDSHAKE-ERROR
+   :EXCESS_HANDSHAKE_DATA:."
   (let* ((finished (handshake-message-body message))
          (received-verify-data (finished-message-verify-data finished))
          (ks (server-handshake-key-schedule hs))
@@ -912,6 +915,16 @@
        (server-handshake-record-layer hs)
        :read key iv
        cipher-suite))
+    ;; Handshake octets after client Finished cross a key change (RFC 8446
+    ;; Section 5.1); refuse them as the client refuses them after server Finished.
+    (when (server-handshake-message-buffer hs)
+      (let ((extra-len (length (server-handshake-message-buffer hs))))
+        (record-layer-write-alert (server-handshake-record-layer hs)
+                                  +alert-level-fatal+ +alert-unexpected-message+)
+        (error 'tls-handshake-error
+               :message (format nil ":EXCESS_HANDSHAKE_DATA: ~D extra bytes after client Finished"
+                                extra-len)
+               :state :wait-client-finished)))
     (setf (server-handshake-state hs) :connected)))
 
 ;;;; Session Resumption (NewSessionTicket)

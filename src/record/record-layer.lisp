@@ -283,7 +283,17 @@
   ;; CLOSE-STAGED-P records that close_notify was staged.
   (failed-p nil :type boolean)
   (fatal-staged-p nil :type boolean)
-  (close-staged-p nil :type boolean))
+  (close-staged-p nil :type boolean)
+  ;; Flood caps on the fed path, and the counts they bound.  A cap is how many
+  ;; units are served with no non-empty application data between them; the
+  ;; next one is refused.  A non-empty application-data record restarts both
+  ;; counts.  MAX-KEY-UPDATES is stored and not yet enforced: nothing services
+  ;; KeyUpdate yet.
+  (max-empty-records +max-empty-records+ :type (and fixnum unsigned-byte))
+  (max-consecutive-alerts +max-warning-alerts+ :type (and fixnum unsigned-byte))
+  (max-key-updates +max-key-updates+ :type (and fixnum unsigned-byte))
+  (empty-record-count 0 :type fixnum)
+  (alert-count 0 :type fixnum))
 
 (declaim (inline record-layer-in-content-type
                  record-layer-in-version
@@ -312,21 +322,34 @@
                                       (max-in-ciphertext +max-record-size-with-padding+)
                                       (max-in-plaintext +max-record-size+)
                                       (max-out-plaintext +max-record-size+)
-                                      (max-out-ciphertext +max-record-size-with-padding+))
+                                      (max-out-ciphertext +max-record-size-with-padding+)
+                                      (max-empty-records +max-empty-records+)
+                                      (max-consecutive-alerts +max-warning-alerts+)
+                                      (max-key-updates +max-key-updates+))
   "Create a new record layer for the given stream.
    MAX-SEND-FRAGMENT sets the maximum plaintext size for outgoing records.
    REQUEST-CONTEXT is an optional cl-cancel context for timeout/cancellation support.
    MAX-IN-CIPHERTEXT, MAX-IN-PLAINTEXT, MAX-OUT-PLAINTEXT and MAX-OUT-CIPHERTEXT
    are this layer's own budgets for the four record buffers.  They default to
    the protocol ceilings, which is what the layer has always accepted; a caller
-   that wants a smaller memory footprint per connection can set them lower."
+   that wants a smaller memory footprint per connection can set them lower.
+
+   MAX-EMPTY-RECORDS and MAX-CONSECUTIVE-ALERTS are the flood caps the fed path
+   enforces.  Each is how many records of its kind are served with no non-empty
+   application data between them before the next is refused with
+   TLS-RECORD-FLOOD: empty application-data records for the first, alert records
+   for the second.  MAX-KEY-UPDATES is stored and not yet enforced.  The three
+   default to +MAX-EMPTY-RECORDS+, +MAX-WARNING-ALERTS+, and +MAX-KEY-UPDATES+."
   (%make-record-layer :stream stream
                       :max-send-fragment max-send-fragment
                       :request-context request-context
                       :max-in-ciphertext max-in-ciphertext
                       :max-in-plaintext max-in-plaintext
                       :max-out-plaintext max-out-plaintext
-                      :max-out-ciphertext max-out-ciphertext))
+                      :max-out-ciphertext max-out-ciphertext
+                      :max-empty-records max-empty-records
+                      :max-consecutive-alerts max-consecutive-alerts
+                      :max-key-updates max-key-updates))
 
 ;;; A live connection is adopted by handing over the cipher objects themselves,
 ;;; never key material.  An AEAD cipher owns its record sequence number, and
@@ -351,7 +374,10 @@
                                        (max-in-ciphertext +max-record-size-with-padding+)
                                        (max-in-plaintext +max-record-size+)
                                        (max-out-plaintext +max-record-size+)
-                                       (max-out-ciphertext +max-record-size-with-padding+))
+                                       (max-out-ciphertext +max-record-size-with-padding+)
+                                       (max-empty-records +max-empty-records+)
+                                       (max-consecutive-alerts +max-warning-alerts+)
+                                       (max-key-updates +max-key-updates+))
   "Build a record layer for STREAM from a connection that is already established.
 
    READ-CIPHER and WRITE-CIPHER are the live AEAD-CIPHER objects the handshake
@@ -388,6 +414,9 @@
                       :max-in-plaintext max-in-plaintext
                       :max-out-plaintext max-out-plaintext
                       :max-out-ciphertext max-out-ciphertext
+                      :max-empty-records max-empty-records
+                      :max-consecutive-alerts max-consecutive-alerts
+                      :max-key-updates max-key-updates
                       ;; Idle inbound ciphertext cursors, stated here rather
                       ;; than left to the slot defaults, so the assumption is
                       ;; visible at the point the layer is built.
@@ -433,12 +462,14 @@
 
    Draining releases the vector instead of leaving an exhausted one behind, so
    the layer stops holding decrypted octets the moment the last of them is taken
-   and an empty layer has one representation rather than two."
+   and an empty layer has one representation rather than two.  A span outside
+   BUFFER signals TLS-RECORD-LAYER-MISUSE."
   (declare (type record-layer layer)
            (type octet-vector buffer))
   (unless (<= 0 start end (length buffer))
-    (error "record-layer-take-plaintext: [~D,~D) lies outside a buffer of ~D octets."
-           start end (length buffer)))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-take-plaintext: [~D,~D) lies outside a buffer of ~D octets."
+           :format-arguments (list start end (length buffer))))
   (let ((held (record-layer-in-plaintext layer)))
     (if (null held)
         0
@@ -678,12 +709,14 @@
    been staged, because the payload would follow a fatal alert or a close onto
    the wire.
 
-   An empty span stages nothing and produces no record."
+   An empty span stages nothing and produces no record.  A span outside DATA
+   signals TLS-RECORD-LAYER-MISUSE."
   (declare (type record-layer layer)
            (type octet-vector data))
   (unless (<= 0 start end (length data))
-    (error "record-layer-submit-plaintext: [~D,~D) lies outside a buffer of ~D octets."
-           start end (length data)))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-submit-plaintext: [~D,~D) lies outside a buffer of ~D octets."
+           :format-arguments (list start end (length data))))
   (cond ((record-layer-failed-p layer)
          (error 'tls-record-layer-ended
                 :content-type content-type :operation :submit :cause :failed))
@@ -765,12 +798,20 @@
    warning alert once the layer has failed or close_notify has been staged, and
    for a fatal alert once one has been staged or close_notify has drained.
    A fatal alert is therefore accepted at most once, and not at all once
-   close_notify has drained."
+   close_notify has drained.  A level other than 1 or 2 signals
+   TLS-RECORD-LAYER-MISUSE, and a description that is not an octet signals
+   TLS-RECORD-LAYER-ARGUMENT-TYPE-ERROR."
   (declare (type record-layer layer))
   (unless (or (eql level +alert-level-warning+) (eql level +alert-level-fatal+))
-    (error "record-layer-stage-alert: alert level ~S is neither warning (1) nor fatal (2)."
-           level))
-  (check-type description (unsigned-byte 8))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-stage-alert: alert level ~S is neither warning (1) nor fatal (2)."
+           :format-arguments (list level)))
+  (unless (typep description '(unsigned-byte 8))
+    (error 'tls-record-layer-argument-type-error
+           :datum description
+           :expected-type '(unsigned-byte 8)
+           :format-control "record-layer-stage-alert: alert description ~S is not an octet."
+           :format-arguments (list description)))
   (flet ((refuse (cause)
            (error 'tls-record-layer-ended
                   :content-type +content-type-alert+ :operation :alert :cause cause)))
@@ -872,8 +913,9 @@
                           (record-layer-max-out-plaintext layer))))
           (declare (type fixnum limit))
           (when (< limit 1)
-            (error "record-layer-pending-output: a fragment limit of ~D octets can carry nothing."
-                   limit))
+            (error 'tls-record-layer-misuse
+                   :format-control "record-layer-pending-output: a fragment limit of ~D octets can carry nothing."
+                   :format-arguments (list limit)))
           (let ((stop (min to (+ from limit))))
             (declare (type fixnum stop))
             (return-from record-layer-frame-next-record
@@ -931,9 +973,15 @@
    skips ciphertext the peer needs, and one that is too small repeats octets it
    has already had.  Either way the peer sees a record that will not
    authenticate, and it reads as the connection being tampered with rather than
-   as a miscounted write."
+   as a miscounted write.  Signals TLS-RECORD-LAYER-ARGUMENT-TYPE-ERROR, a
+   TYPE-ERROR, for a count that is not a non-negative integer."
   (declare (type record-layer layer))
-  (check-type count (integer 0))
+  (unless (typep count '(integer 0))
+    (error 'tls-record-layer-argument-type-error
+           :datum count
+           :expected-type '(integer 0)
+           :format-control "record-layer-ack-output: COUNT ~S is not a non-negative integer."
+           :format-arguments (list count)))
   (let* ((record (record-layer-out-record layer))
          (sent (record-layer-out-record-sent layer))
          (size (if record (length record) 0))
@@ -1114,7 +1162,13 @@
    somebody took a payload that does not exist.
 
    The layer's inbound plaintext budget is applied here, which is the first
-   point at which the size is known."
+   point at which the size is known.
+
+   The flood caps are applied here too, because a dropped record never reaches
+   the caller and so cannot be counted by it.  Signals TLS-RECORD-FLOOD for the
+   empty application-data record or the alert record one past its cap; the
+   refused record is not held.  A non-empty application-data record restarts
+   both counts."
   (declare (type record-layer layer)
            (type fixnum content-type)
            (type octet-vector plaintext))
@@ -1122,12 +1176,28 @@
     (declare (type fixnum limit))
     (when (> (length plaintext) limit)
       (error 'tls-record-overflow :size (length plaintext) :max-size limit)))
-  (cond ((/= content-type +content-type-application-data+)
+  (cond ((= content-type +content-type-application-data+)
+         (cond ((plusp (length plaintext))
+                (setf (record-layer-empty-record-count layer) 0
+                      (record-layer-alert-count layer) 0
+                      (record-layer-in-plaintext layer) plaintext
+                      (record-layer-in-plaintext-start layer) 0))
+               ((> (incf (record-layer-empty-record-count layer))
+                   (record-layer-max-empty-records layer))
+                (error 'tls-record-flood
+                       :content-type content-type
+                       :kind :empty-records
+                       :limit (record-layer-max-empty-records layer)))))
+        (t
+         (when (and (= content-type +content-type-alert+)
+                    (> (incf (record-layer-alert-count layer))
+                       (record-layer-max-consecutive-alerts layer)))
+           (error 'tls-record-flood
+                  :content-type content-type
+                  :kind :alerts
+                  :limit (record-layer-max-consecutive-alerts layer)))
          (setf (record-layer-in-message layer) plaintext
-               (record-layer-in-message-content-type layer) content-type))
-        ((plusp (length plaintext))
-         (setf (record-layer-in-plaintext layer) plaintext
-               (record-layer-in-plaintext-start layer) 0)))
+               (record-layer-in-message-content-type layer) content-type)))
   content-type)
 
 (defun record-layer-complete-inbound-record (layer)
@@ -1217,28 +1287,43 @@
    this time round, takes nothing, and changes nothing; only
    RECORD-LAYER-NOTE-TRANSPORT-EOF says the peer is finished.  Offering octets
    after that has been said is a caller error, because there is no way for them
-   to have arrived.
+   to have arrived.  That error, and a span outside DATA, signal
+   TLS-RECORD-LAYER-MISUSE and leave the layer as it was.
 
-   A protocol fault found while reading a record fails the layer before the
-   condition reaches any handler, and abandons the partly read record.  Once the
+   Any error raised while reading a record fails the layer before the condition
+   reaches any handler, and abandons the partly read record: a protocol fault,
+   and equally a condition no part of the engine anticipated.  The exception is
+   a condition CLASSIFY-RECORD-FAULT answers :DRIVER-FAULT, which leaves the
+   layer as it was.  Once the
    layer has failed, octets offered signal TLS-RECORD-LAYER-ENDED, and an empty
-   hand-over takes nothing."
+   hand-over takes nothing.
+
+   The flood caps are faults of this kind.  An empty application-data record or
+   an alert record over its cap signals TLS-RECORD-FLOOD.  Each cap counts
+   records of its kind with no non-empty application data between them.
+   For any condition signalled here, CLASSIFY-RECORD-FAULT returns one of three
+   answers: :ALERT with the alert owed, :DRIVER-FAULT with no alert, or
+   :UNCLASSIFIED with a fatal internal_error."
   (declare (type record-layer layer)
            (type octet-vector data))
   (unless (<= 0 start end (length data))
-    (error "record-layer-feed-ciphertext: [~D,~D) lies outside a buffer of ~D octets."
-           start end (length data)))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-feed-ciphertext: [~D,~D) lies outside a buffer of ~D octets."
+           :format-arguments (list start end (length data))))
   (when (and (record-layer-in-eof layer) (< start end))
-    (error "record-layer-feed-ciphertext: ~D octet~:P offered after the transport was declared closed."
-           (- end start)))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-feed-ciphertext: ~D octet~:P offered after the transport was declared closed."
+           :format-arguments (list (- end start))))
   (when (and (record-layer-failed-p layer) (< start end))
     (error 'tls-record-layer-ended :operation :feed :cause :failed))
   (if (or (record-layer-failed-p layer)
           (record-layer-inbound-held-p layer))
       0
-      (handler-bind ((tls-error (lambda (condition)
-                                  (declare (ignore condition))
-                                  (record-layer-fail layer))))
+      ;; Fail closed: any error from reading a record fails the layer before a
+      ;; handler runs, except the driver's own misuse, which leaves it as it was.
+      (handler-bind ((error (lambda (condition)
+                              (unless (eq (classify-record-fault condition) :driver-fault)
+                                (record-layer-fail layer)))))
         (let ((from start))
           (declare (type fixnum from))
           (when (eq (record-layer-in-phase layer) :idle)
@@ -1339,6 +1424,59 @@
       (record-layer-fail layer)
       (error truncation)))
   (values))
+
+;;;; Answering a fault
+;;;
+;;; A driver catches whatever a record engine verb signals and has to decide
+;;; whether the peer is owed an alert.  The table below is the whole of that
+;;; decision.  A condition is matched by its exact class, never by a parent, so
+;;; a subclass nobody has reviewed falls through to the default rather than
+;;; inheriting an answer.  The default carries a fatal internal_error: a
+;;; condition nobody anticipated ends the connection with an alert on the wire,
+;;; never in silence.
+
+(defun record-fault-answer-table ()
+  "The reviewed answers, as a list of (CONDITION-CLASS ANSWER LEVEL DESCRIPTION).
+   ANSWER is :ALERT with the alert owed, or :DRIVER-FAULT with NIL for both."
+  '((tls-record-overflow :alert #.+alert-level-fatal+ #.+alert-record-overflow+)
+    (tls-decode-error :alert #.+alert-level-fatal+ #.+alert-decode-error+)
+    (tls-incomplete-record-error :alert #.+alert-level-fatal+ #.+alert-decode-error+)
+    (tls-handshake-error :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
+    (tls-mac-error :alert #.+alert-level-fatal+ #.+alert-bad-record-mac+)
+    (tls-crypto-error :alert #.+alert-level-fatal+ #.+alert-internal-error+)
+    (tls-record-flood :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
+    (tls-output-in-flight :driver-fault nil nil)
+    (tls-output-ack-overrun :driver-fault nil nil)
+    (tls-record-layer-ended :driver-fault nil nil)
+    (tls-plaintext-pending :driver-fault nil nil)
+    (tls-stream-spent :driver-fault nil nil)
+    (tls-record-layer-misuse :driver-fault nil nil)
+    (tls-record-layer-argument-type-error :driver-fault nil nil)))
+
+(defun classify-record-fault (condition)
+  "What a driver owes the peer for CONDITION, caught from a record engine verb,
+   as (VALUES answer level description).
+
+   :ALERT          a protocol fault.  LEVEL and DESCRIPTION are the alert to
+                   stage with RECORD-LAYER-STAGE-ALERT before closing.
+   :DRIVER-FAULT   the driver's own misuse of a verb, for example:
+                     a span outside its buffer;
+                     an acknowledgement overrun;
+                     a call after the direction ended.
+                   LEVEL and DESCRIPTION are NIL.  No alert is owed, and the
+                   layer is as it was before the call.
+   :UNCLASSIFIED   any condition the table does not name, a subclass of a named
+                   one included.  LEVEL and DESCRIPTION are a fatal
+                   internal_error, to be staged exactly as for :ALERT.
+
+   Staging whenever LEVEL is non-NIL is therefore correct for every answer.
+   Signals nothing and changes nothing."
+  (declare (type condition condition))
+  (let ((row (assoc (class-name (class-of condition)) (record-fault-answer-table))))
+    (if row
+        (destructuring-bind (answer level description) (rest row)
+          (values answer level description))
+        (values :unclassified +alert-level-fatal+ +alert-internal-error+))))
 
 ;;;; Alert Processing
 

@@ -1041,6 +1041,12 @@
                     "TLS-RECORD-LAYER-ENDED"
                     "TLS-RECORD-LAYER-ENDED-OPERATION"
                     "TLS-RECORD-LAYER-ENDED-CAUSE"
+                    "TLS-RECORD-FLOOD"
+                    "TLS-RECORD-FLOOD-KIND"
+                    "TLS-RECORD-FLOOD-LIMIT"
+                    "TLS-RECORD-LAYER-MISUSE"
+                    ;; The answer a driver owes for a fault it caught.
+                    "CLASSIFY-RECORD-FAULT"
                     ;; The content types the engine returns and accepts.
                     "+CONTENT-TYPE-CHANGE-CIPHER-SPEC+"
                     "+CONTENT-TYPE-ALERT+"
@@ -1586,6 +1592,622 @@
       (boomer::record-layer-ack-output layer 1))
     (is (readiness-equal layer '(:closed))
         "With close_notify drained the connection is closed")))
+
+;;;; Flood caps on the fed path
+
+;;; The layer drops an empty application-data record rather than holding it,
+;;; and hands an alert to the driver as an opaque message, so a driver never
+;;; sees one and cannot count the other by level.  The caps therefore live on
+;;; the layer.
+
+(defun sealed-record (cipher content-type body)
+  "One whole encrypted record as it appears on the wire: BODY sealed by CIPHER
+   with inner type CONTENT-TYPE, under the application_data outer type."
+  (record-octets boomer::+content-type-application-data+
+                 (boomer::tls13-encrypt-record cipher content-type body)))
+
+(defun fed-condition (layer wire)
+  "The condition that offering WIRE to LAYER once signals, or NIL when the offer
+   signals nothing."
+  (handler-case (progn (boomer::record-layer-feed-ciphertext layer wire) nil)
+    (error (condition) condition)))
+
+(defun served-count (layer wire n &key take)
+  "Offer WIRE to LAYER N times and count the offers it consumed whole without
+   signalling.  With TAKE, the message each offer leaves is taken before the
+   next, as a driver does."
+  (loop repeat n
+        count (and (= (length wire) (boomer::record-layer-feed-ciphertext layer wire))
+                   (or (not take) (taken-message layer)))))
+
+(test flood-caps-are-constructor-and-adoption-arguments
+  "The three flood caps default to the constants the blocking path enforces, and
+   a constructor argument or an adoption argument sets each one.  An adopted cap
+   is the one the fed path enforces: with an empty-record cap of 2 the third
+   empty record is refused.
+
+   The control is an adoption with no cap arguments, which carries the defaults
+   and serves that third empty record."
+  (let ((layer (boomer::make-record-layer nil)))
+    (is (= boomer::+max-empty-records+ (boomer::record-layer-max-empty-records layer)))
+    (is (= boomer::+max-warning-alerts+
+           (boomer::record-layer-max-consecutive-alerts layer)))
+    (is (= boomer::+max-key-updates+ (boomer::record-layer-max-key-updates layer))))
+  (let ((layer (boomer::make-record-layer nil :max-empty-records 3
+                                              :max-consecutive-alerts 2
+                                              :max-key-updates 1)))
+    (is (= 3 (boomer::record-layer-max-empty-records layer)))
+    (is (= 2 (boomer::record-layer-max-consecutive-alerts layer)))
+    (is (= 1 (boomer::record-layer-max-key-updates layer))))
+  (flet ((adopted (&rest keys)
+           (apply #'boomer::adopt-record-layer-from-tls-stream
+                  (make-handover-stream (boomer::octet-vector) 0) keys))
+         (empty-records (n)
+           ;; The peer seals with its own copy of the layer's read keys.
+           (let ((peer (handover-cipher 1)))
+             (loop repeat n
+                   collect (sealed-record peer boomer::+content-type-application-data+
+                                          (boomer::octet-vector))))))
+    (let ((layer (adopted :max-empty-records 2 :max-consecutive-alerts 1
+                          :max-key-updates 7)))
+      (is (= 2 (boomer::record-layer-max-empty-records layer)))
+      (is (= 1 (boomer::record-layer-max-consecutive-alerts layer)))
+      (is (= 7 (boomer::record-layer-max-key-updates layer)))
+      (destructuring-bind (first second third) (empty-records 3)
+        (is (= (length first) (boomer::record-layer-feed-ciphertext layer first)))
+        (is (= (length second) (boomer::record-layer-feed-ciphertext layer second))
+            "The second empty record, the last an adopted cap of 2 allows, is served")
+        (is (typep (fed-condition layer third) 'boomer::tls-record-flood)
+            "The third empty record is refused under an adopted cap of 2")))
+    (let ((layer (adopted)))
+      (is (= boomer::+max-empty-records+ (boomer::record-layer-max-empty-records layer)))
+      (is (= boomer::+max-warning-alerts+
+             (boomer::record-layer-max-consecutive-alerts layer)))
+      (is (= boomer::+max-key-updates+ (boomer::record-layer-max-key-updates layer)))
+      (destructuring-bind (first second third) (empty-records 3)
+        (boomer::record-layer-feed-ciphertext layer first)
+        (boomer::record-layer-feed-ciphertext layer second)
+        (is (= (length third) (boomer::record-layer-feed-ciphertext layer third))
+            "Under the default cap the third empty record is served")))))
+
+(test empty-record-cap-serves-the-last-and-refuses-the-next
+  "Under the default cap of 32, thirty-two consecutive empty application-data
+   records are consumed and the thirty-third is refused with TLS-RECORD-FLOOD,
+   a TLS-RECORD-ERROR, which fails the layer.
+
+   The control is the same run with one non-empty application-data record after
+   the thirty-second: the count starts again and thirty-two more empty records
+   are served."
+  (let ((empty (record-octets boomer::+content-type-application-data+
+                              (boomer::octet-vector)))
+        (data (record-octets boomer::+content-type-application-data+
+                             (counting-payload 3))))
+    (is (= 32 boomer::+max-empty-records+))
+    (let ((layer (inbound-layer)))
+      (is (= 32 (served-count layer empty 32))
+          "Thirty-two consecutive empty records are served")
+      (is (readiness-equal layer '(:established :needs-read))
+          "The thirty-second empty record leaves the layer established")
+      (let ((refusal (fed-condition layer empty)))
+        (is (typep refusal 'boomer::tls-record-flood)
+            "The thirty-third empty record is refused")
+        (is (typep refusal 'boomer:tls-record-error)
+            "The refusal is a TLS-RECORD-ERROR")
+        (when (typep refusal 'boomer::tls-record-flood)
+          (is (eq :empty-records (boomer::tls-record-flood-kind refusal)))
+          (is (= 32 (boomer::tls-record-flood-limit refusal)))))
+      (is (readiness-equal layer '(:failed))
+          "The refusal fails the layer"))
+    (let ((layer (inbound-layer)))
+      (served-count layer empty 32)
+      (is (= (length data) (boomer::record-layer-feed-ciphertext layer data)))
+      (is (equalp (counting-payload 3) (handover-drain layer)))
+      (is (= 32 (served-count layer empty 32))
+          "After a non-empty record thirty-two more empty records are served")
+      (is (readiness-equal layer '(:established :needs-read))))))
+
+(test alert-cap-serves-the-last-and-refuses-the-next
+  "Under the default cap of 4, four alert records with no non-empty application
+   data between them are handed out, and the fifth is refused with
+   TLS-RECORD-FLOOD and never held.  The count covers
+   every alert level, because the layer does not interpret alerts.
+
+   The control is the fourth alert, a fatal one, which is held and taken like
+   any message."
+  (let ((alerts (mapcar (lambda (body)
+                          (record-octets boomer::+content-type-alert+ body))
+                        (list (boomer::octet-vector 1 90) (boomer::octet-vector 1 90)
+                              (boomer::octet-vector 1 90) (boomer::octet-vector 2 40)
+                              (boomer::octet-vector 1 90))))
+        (layer (inbound-layer)))
+    (is (= 4 boomer::+max-warning-alerts+))
+    (loop for wire in (subseq alerts 0 4)
+          for i from 1
+          do (is (= (length wire) (boomer::record-layer-feed-ciphertext layer wire)))
+             (is (equalp (subseq wire 5) (taken-message layer))
+                 "Alert ~D of 4 is handed out" i))
+    (let ((refusal (fed-condition layer (fifth alerts))))
+      (is (typep refusal 'boomer::tls-record-flood)
+          "The fifth consecutive alert is refused")
+      (is (typep refusal 'boomer:tls-record-error)
+          "The refusal is a TLS-RECORD-ERROR")
+      (when (typep refusal 'boomer::tls-record-flood)
+        (is (eq :alerts (boomer::tls-record-flood-kind refusal)))
+        (is (= 4 (boomer::tls-record-flood-limit refusal)))))
+    (is (not (boomer::record-layer-message-available-p layer))
+        "The refused alert is not held")
+    (is (readiness-equal layer '(:failed))
+        "The refusal fails the layer")))
+
+(test non-empty-application-data-resets-the-alert-count
+  "A non-empty application-data record between alerts starts the alert count
+   again: four alerts, one record of application data, then four more alerts are
+   all handed out, and the next one is refused.
+
+   The control is an empty application-data record in the same place.  It
+   carries no data and leaves the count where it was, so the next alert is
+   refused."
+  (let ((alert (record-octets boomer::+content-type-alert+ (boomer::octet-vector 1 90)))
+        (data (record-octets boomer::+content-type-application-data+
+                             (counting-payload 3)))
+        (empty (record-octets boomer::+content-type-application-data+
+                              (boomer::octet-vector))))
+    (let ((layer (inbound-layer)))
+      (is (= 4 (served-count layer alert 4 :take t)))
+      (is (= (length data) (boomer::record-layer-feed-ciphertext layer data)))
+      (is (equalp (counting-payload 3) (handover-drain layer)))
+      (is (= 4 (served-count layer alert 4 :take t))
+          "Four more alerts are handed out after a non-empty record")
+      (is (typep (fed-condition layer alert) 'boomer::tls-record-flood)
+          "The fifth alert since the non-empty record is refused"))
+    (let ((layer (inbound-layer)))
+      (is (= 4 (served-count layer alert 4 :take t)))
+      (is (= (length empty) (boomer::record-layer-feed-ciphertext layer empty))
+          "The empty record is served")
+      (is (typep (fed-condition layer alert) 'boomer::tls-record-flood)
+          "After an empty record the fifth alert is refused"))))
+
+;;;; Answering a fault: the frozen table
+
+(defun frozen-fault-table ()
+  "Every signalling site reachable from the exported record engine verbs, as
+   (SITE CONDITION ANSWER LEVEL DESCRIPTION).  ANSWER is :ALERT, :DRIVER-FAULT,
+   or :UNCLASSIFIED; LEVEL and DESCRIPTION are the alert owed, NIL for a driver
+   fault.  A change here is a change to what reaches the wire."
+  '(;; Protocol faults: an alert is owed.
+    ("record-layer-begin-inbound-body: declared length over the inbound budget"
+     boomer::tls-record-overflow :alert 2 22)
+    ("record-layer-hold-inbound: plaintext over the inbound budget"
+     boomer::tls-record-overflow :alert 2 22)
+    ("tls13-decrypt-record: inner plaintext over 2^14 + 1 octets"
+     boomer::tls-record-overflow :alert 2 22)
+    ("record-layer-begin-inbound-body: content type outside 20 to 24"
+     boomer::tls-decode-error :alert 2 50)
+    ("record-layer-note-transport-eof: transport closed part way through a record"
+     boomer::tls-incomplete-record-error :alert 2 50)
+    ("record-layer-complete-inbound-record: change_cipher_spec over its cap"
+     boomer::tls-handshake-error :alert 2 10)
+    ("record-layer-complete-inbound-record: outer type other than application_data under a cipher"
+     boomer::tls-handshake-error :alert 2 10)
+    ("tls13-decrypt-record: authentication failure, or no inner content type"
+     boomer::tls-mac-error :alert 2 20)
+    ("aead-encrypt, aead-decrypt, aead-increment-sequence: unsupported suite, bad key length, sequence overflow"
+     boomer::tls-crypto-error :alert 2 80)
+    ("record-layer-hold-inbound: consecutive empty application-data records over the cap"
+     boomer::tls-record-flood :alert 2 10)
+    ("record-layer-hold-inbound: consecutive alert records over the cap"
+     boomer::tls-record-flood :alert 2 10)
+    ;; The driver's own misuse: no alert is owed and the layer is unchanged.
+    ("record-layer-submit-plaintext: second submission while one drains"
+     boomer::tls-output-in-flight :driver-fault nil nil)
+    ("record-layer-ack-output: count over what is outstanding"
+     boomer::tls-output-ack-overrun :driver-fault nil nil)
+    ("record-layer-feed-ciphertext: span outside the buffer"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-feed-ciphertext: octets offered after the end-of-file verb"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-submit-plaintext: span outside the buffer"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-take-plaintext: span outside the buffer"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-frame-next-record: fragment limit of zero"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-stage-alert: level neither warning nor fatal"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
+    ("record-layer-ack-output: count not a non-negative integer"
+     boomer::tls-record-layer-argument-type-error :driver-fault nil nil)
+    ("record-layer-stage-alert: description not an octet"
+     boomer::tls-record-layer-argument-type-error :driver-fault nil nil)
+    ("record-layer-submit-plaintext, -feed-ciphertext, -stage-alert: direction ended"
+     boomer::tls-record-layer-ended :driver-fault nil nil)
+    ("record-layer-read: record asked for while plaintext is held"
+     boomer::tls-plaintext-pending :driver-fault nil nil)
+    ("check-tls-stream-unspent: a stream used after its handover"
+     boomer::tls-stream-spent :driver-fault nil nil)
+    ;; Answered by the default, named so the answer is reviewed rather than
+    ;; inherited.
+    ("adopt-record-layer-from-tls-stream, adopt-record-layer: refused argument"
+     simple-error :unclassified 2 80)
+    ("adopt-record-layer: plaintext argument of the wrong type"
+     simple-type-error :unclassified 2 80)))
+
+(define-condition unlisted-record-fault (error) ()
+  (:documentation "A fault no row of the frozen table names, standing for a defect
+   nobody anticipated."))
+
+(define-condition unlisted-ack-overrun (boomer::tls-output-ack-overrun) ()
+  (:documentation "A subclass of a driver-fault condition that no row names."))
+
+(define-condition unlisted-mac-error (boomer::tls-mac-error) ()
+  (:documentation "A subclass of an alert-answered condition that no row names."))
+
+(test fault-classifier-answers-the-frozen-table
+  "Every row of the frozen table gets exactly its answer from
+   CLASSIFY-RECORD-FAULT, and the classifier's own table names exactly the
+   conditions the frozen table answers with an alert or a driver fault, so a row
+   added on either side alone fails here.
+
+   The control arm is a condition absent from the table: a fault unrelated to
+   TLS, a subclass of a driver-fault condition, and a subclass of an alert
+   condition.  Each is answered :UNCLASSIFIED with a fatal internal_error, never
+   :DRIVER-FAULT and never nothing.  A classifier whose default owed nothing, or
+   which matched subclasses, fails this arm and passes every row above it."
+  (let ((rows (frozen-fault-table)))
+    (dolist (row rows)
+      (destructuring-bind (site condition answer level description) row
+        (multiple-value-bind (got-answer got-level got-description)
+            (boomer::classify-record-fault (make-condition condition))
+          (is (equal (list answer level description)
+                     (list got-answer got-level got-description))
+              "~A: ~S answers ~S, expected ~S"
+              site condition (list got-answer got-level got-description)
+              (list answer level description)))))
+    (let ((frozen (remove-duplicates
+                   (loop for (nil condition answer) in rows
+                         unless (eq answer :unclassified) collect condition)))
+          (source (mapcar #'first (boomer::record-fault-answer-table))))
+      (is (= (length source) (length (remove-duplicates source)))
+          "The classifier table names a condition twice")
+      (is (null (set-difference source frozen))
+          "Classified but absent from the frozen table: ~S"
+          (set-difference source frozen))
+      (is (null (set-difference frozen source))
+          "In the frozen table but absent from the classifier table: ~S"
+          (set-difference frozen source)))
+    (dolist (absent '(unlisted-record-fault unlisted-ack-overrun unlisted-mac-error))
+      (is (null (find absent rows :key #'second))
+          "~S is absent from the frozen table" absent)
+      (multiple-value-bind (answer level description)
+          (boomer::classify-record-fault (make-condition absent))
+        (is (eq :unclassified answer)
+            "~S, absent from the table, answers ~S, expected :UNCLASSIFIED"
+            absent answer)
+        (is (eql boomer:+alert-level-fatal+ level)
+            "~S, absent from the table, carries alert level ~S, expected fatal"
+            absent level)
+        (is (eql boomer:+alert-internal-error+ description)
+            "~S, absent from the table, carries alert ~S, expected internal_error"
+            absent description)))))
+
+(test driver-misuse-answers-driver-fault-and-leaves-the-layer-as-it-was
+  "Each misuse site of the frozen table, provoked, signals a condition the
+   classifier answers :DRIVER-FAULT with no alert, and leaves the readiness
+   report as it was.  The misuse that signalled a plain error or a type error
+   still does, so a handler on either catches it.
+
+   The control is a protocol fault from the feed, which the classifier answers
+   with an alert and which fails the layer."
+  (flet ((idle () (inbound-layer))
+         (draining ()
+           (let ((layer (outbound-layer (outbound-cipher))))
+             (boomer::record-layer-submit-plaintext
+              layer boomer::+content-type-application-data+ (counting-payload 40))
+             layer)))
+    (dolist (misuse
+             (list
+              (list "feed span" #'idle 'simple-error
+                    (lambda (layer)
+                      (boomer::record-layer-feed-ciphertext
+                       layer (counting-payload 4) :start 3 :end 9)))
+              (list "feed after end of file"
+                    (lambda ()
+                      (let ((layer (idle)))
+                        (boomer::record-layer-note-transport-eof layer)
+                        layer))
+                    'simple-error
+                    (lambda (layer)
+                      (boomer::record-layer-feed-ciphertext layer (counting-payload 4))))
+              (list "submit span" #'idle 'simple-error
+                    (lambda (layer)
+                      (boomer::record-layer-submit-plaintext
+                       layer boomer::+content-type-application-data+
+                       (counting-payload 2) :start 0 :end 5)))
+              (list "take span" #'idle 'simple-error
+                    (lambda (layer)
+                      (boomer::record-layer-take-plaintext
+                       layer (boomer::make-octet-vector 2) :start 1 :end 5)))
+              (list "zero fragment limit"
+                    (lambda ()
+                      (let ((layer (boomer::make-record-layer nil :max-send-fragment 0)))
+                        (boomer::record-layer-submit-plaintext
+                         layer boomer::+content-type-application-data+
+                         (counting-payload 4))
+                        layer))
+                    'simple-error
+                    #'boomer::record-layer-pending-output)
+              (list "alert level" #'idle 'simple-error
+                    (lambda (layer) (boomer::record-layer-stage-alert layer 3 0)))
+              (list "alert description" #'idle 'type-error
+                    (lambda (layer) (boomer::record-layer-stage-alert layer 1 256)))
+              (list "negative acknowledgement" #'draining 'type-error
+                    (lambda (layer) (boomer::record-layer-ack-output layer -1)))
+              (list "acknowledgement overrun" #'idle 'boomer:tls-record-error
+                    (lambda (layer) (boomer::record-layer-ack-output layer 1)))
+              (list "second submission" #'draining 'boomer:tls-record-error
+                    (lambda (layer)
+                      (boomer::record-layer-submit-plaintext
+                       layer boomer::+content-type-application-data+
+                       (counting-payload 4))))
+              (list "submission after failure"
+                    (lambda ()
+                      (let ((layer (idle)))
+                        (boomer::record-layer-stage-alert
+                         layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+)
+                        layer))
+                    'boomer:tls-record-error
+                    (lambda (layer)
+                      (boomer::record-layer-submit-plaintext
+                       layer boomer::+content-type-application-data+
+                       (counting-payload 4))))))
+      (destructuring-bind (label setup still action) misuse
+        (let* ((layer (funcall setup))
+               (before (boomer::record-layer-readiness layer))
+               (fault (handler-case (progn (funcall action layer) nil)
+                        (error (condition) condition))))
+          (is (typep fault still)
+              "~A signals ~S, expected a ~S" label fault still)
+          (multiple-value-bind (answer level description)
+              (boomer::classify-record-fault fault)
+            (is (equal '(:driver-fault nil nil) (list answer level description))
+                "~A answers ~S, expected :DRIVER-FAULT with no alert"
+                label (list answer level description)))
+          (is (equal before (boomer::record-layer-readiness layer))
+              "~A changes the readiness report from ~S to ~S"
+              label before (boomer::record-layer-readiness layer))))))
+  (let* ((layer (inbound-layer))
+         (fault (fed-condition layer (record-octets 99 (counting-payload 3)))))
+    (is (eq :alert (boomer::classify-record-fault fault))
+        "A protocol fault from the feed is answered with an alert")
+    (is (readiness-equal layer '(:failed))
+        "A protocol fault from the feed fails the layer")))
+
+;;;; Answering a fault: the sequence a driver runs, from feed to wire
+
+(defun open-sealed-record (cipher wire)
+  "The inner content type and plaintext of WIRE, one whole encrypted record, as
+   (VALUES content-type plaintext), opened with CIPHER, the peer's copy of the
+   sender's write keys."
+  (multiple-value-bind (plaintext content-type)
+      (boomer::tls13-decrypt-record cipher (subseq wire 5) (subseq wire 0 5))
+    (values content-type plaintext)))
+
+(defun drain-to-transport (layer)
+  "Hand LAYER's outbound octets to a transport that takes all but the last
+   octet of each record, then the last.  Returns every octet the transport
+   received, and the readiness report taken one octet short of the end of the
+   final record, or NIL when nothing was sent."
+  (let ((received (make-array 0 :element-type '(unsigned-byte 8)
+                                :adjustable t :fill-pointer 0))
+        (short nil))
+    (loop
+      (multiple-value-bind (record start end) (boomer::record-layer-pending-output layer)
+        (when (null record)
+          (return))
+        (loop for i from start below end
+              do (vector-push-extend (aref record i) received))
+        (boomer::record-layer-ack-output layer (- end start 1))
+        (setf short (boomer::record-layer-readiness layer))
+        (boomer::record-layer-ack-output layer 1)))
+    (values (coerce received '(simple-array (unsigned-byte 8) (*))) short)))
+
+(defun call-with-decrypt-signalling (condition-type thunk)
+  "Call THUNK while record decryption signals CONDITION-TYPE in place of
+   decrypting, and restore the decryption routine on exit, however THUNK exits.
+   This is how a test raises a fault from inside the feed that no part of the
+   library signals."
+  (let ((original (fdefinition 'boomer::tls13-decrypt-record)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'boomer::tls13-decrypt-record)
+                 (lambda (&rest arguments)
+                   (declare (ignore arguments))
+                   (error condition-type)))
+           (funcall thunk))
+      (setf (fdefinition 'boomer::tls13-decrypt-record) original))))
+
+(defun faulted-handover-layer (wire &optional decrypt-signals)
+  "A layer adopted from a fabricated stream and fed WIRE once, as
+   (VALUES layer condition), where CONDITION is what the feed signalled.  With
+   DECRYPT-SIGNALS, record decryption signals that condition type instead."
+  (let ((layer (boomer::adopt-record-layer-from-tls-stream
+                (make-handover-stream (boomer::octet-vector) 0))))
+    (values layer
+            (if decrypt-signals
+                (call-with-decrypt-signalling
+                 decrypt-signals (lambda () (fed-condition layer wire)))
+                (fed-condition layer wire)))))
+
+(test classified-fed-fault-reaches-the-transport-as-its-alert
+  "The whole sequence a driver runs, through an adopted layer: a forged record is
+   fed and fails authentication inside the feed; the driver catches the
+   condition, classifies it, stages the alert the classifier names, and drains
+   the layer to the transport.  The octets the transport receives are one
+   record that the peer's copy of the write keys opens to a fatal
+   bad_record_mac alert.  Along the way the feed refuses further ciphertext and
+   the report reads (:FAILED :NEEDS-WRITE) until the last octet of the alert is
+   acknowledged.
+
+   The control is the same fault with no alert staged, which leaves the
+   transport with no octets."
+  (let ((forged (record-octets boomer::+content-type-application-data+
+                               (counting-payload 24))))
+    (multiple-value-bind (layer fault) (faulted-handover-layer forged)
+      (is (typep fault 'boomer::tls-mac-error)
+          "A forged record fails authentication inside the feed")
+      (is (readiness-equal layer '(:failed))
+          "The fault fails the layer, which owes nothing yet")
+      (is (typep (fed-condition layer (counting-payload 4)) 'boomer::tls-record-layer-ended)
+          "The feed refuses further ciphertext")
+      (multiple-value-bind (answer level description)
+          (boomer::classify-record-fault fault)
+        (is (eq :alert answer))
+        (is (eql boomer:+alert-level-fatal+ level))
+        (is (eql boomer::+alert-bad-record-mac+ description))
+        (when (and level description)
+          (is (zerop (boomer::record-layer-stage-alert layer level description))
+              "Nothing was submitted, so staging discards nothing")))
+      (is (readiness-equal layer '(:failed :needs-write))
+          "The staged alert is write interest")
+      (multiple-value-bind (wire short) (drain-to-transport layer)
+        (is (and short (null (set-exclusive-or short '(:failed :needs-write))))
+            "One octet short of the end the alert is still owed, got ~S" short)
+        (is (readiness-equal layer '(:failed))
+            "With the alert drained the layer reads failed alone")
+        (is (and (> (length wire) 5)
+                 (= (aref wire 0) boomer::+content-type-application-data+)
+                 (= (- (length wire) 5) (+ (* 256 (aref wire 3)) (aref wire 4))))
+            "The transport receives exactly one record")
+        (when (> (length wire) 5)
+          (multiple-value-bind (content-type plaintext)
+              (open-sealed-record (handover-cipher 3) wire)
+            (is (eql boomer::+content-type-alert+ content-type)
+                "The record on the transport is an alert")
+            (is (equalp (boomer::octet-vector boomer:+alert-level-fatal+
+                                              boomer::+alert-bad-record-mac+)
+                        plaintext)
+                "The alert on the transport is a fatal bad_record_mac")))))
+    (multiple-value-bind (layer fault) (faulted-handover-layer forged)
+      (is (typep fault 'boomer::tls-mac-error))
+      (is (zerop (length (drain-to-transport layer)))
+          "With no alert staged the transport receives no octets"))))
+
+(test unlisted-fed-fault-reaches-the-transport-as-internal-error
+  "The same sequence for a condition absent from the frozen table, raised from
+   inside the feed: the classifier answers :UNCLASSIFIED and carries a fatal
+   internal_error, the driver stages exactly what it was handed, and the
+   octets the transport receives open to that alert.  Once the alert is staged
+   the feed refuses further ciphertext and the report reads
+   (:FAILED :NEEDS-WRITE) until the alert drains.
+
+   The control is the same fault with no alert staged, which leaves the
+   transport with no octets."
+  (let ((record (sealed-record (handover-cipher 1) boomer::+content-type-application-data+
+                             (counting-payload 6))))
+    (is (null (find 'unlisted-record-fault (frozen-fault-table) :key #'second))
+        "The fault raised is absent from the frozen table")
+    (multiple-value-bind (layer fault) (faulted-handover-layer record 'unlisted-record-fault)
+      (is (typep fault 'unlisted-record-fault)
+          "The unlisted fault is raised from inside the feed")
+      (multiple-value-bind (answer level description)
+          (boomer::classify-record-fault fault)
+        (is (eq :unclassified answer))
+        (is (eql boomer:+alert-level-fatal+ level))
+        (is (eql boomer:+alert-internal-error+ description))
+        (when (and level description)
+          (is (zerop (boomer::record-layer-stage-alert layer level description))
+              "Nothing was submitted, so staging discards nothing")))
+      (is (readiness-equal layer '(:failed :needs-write))
+          "The staged alert fails the layer and is write interest")
+      (is (typep (fed-condition layer (counting-payload 4)) 'boomer::tls-record-layer-ended)
+          "The feed refuses further ciphertext")
+      (multiple-value-bind (wire short) (drain-to-transport layer)
+        (is (and short (null (set-exclusive-or short '(:failed :needs-write))))
+            "One octet short of the end the alert is still owed, got ~S" short)
+        (is (readiness-equal layer '(:failed))
+            "With the alert drained the layer reads failed alone")
+        (is (and (> (length wire) 5)
+                 (= (- (length wire) 5) (+ (* 256 (aref wire 3)) (aref wire 4))))
+            "The transport receives exactly one record")
+        (when (> (length wire) 5)
+          (multiple-value-bind (content-type plaintext)
+              (open-sealed-record (handover-cipher 3) wire)
+            (is (eql boomer::+content-type-alert+ content-type)
+                "The record on the transport is an alert")
+            (is (equalp (boomer::octet-vector boomer:+alert-level-fatal+
+                                              boomer:+alert-internal-error+)
+                        plaintext)
+                "The alert on the transport is a fatal internal_error")))))
+    (multiple-value-bind (layer fault) (faulted-handover-layer record 'unlisted-record-fault)
+      (is (typep fault 'unlisted-record-fault))
+      (is (zerop (length (drain-to-transport layer)))
+          "With no alert staged the transport receives no octets"))))
+
+(test any-fed-error-except-driver-misuse-fails-the-layer
+  "A condition that is not a TLS-ERROR, raised from inside the feed, fails the
+   layer before the stack unwinds: a handler reads :FAILED, the report after
+   the unwind is (:FAILED), further ciphertext is refused, and a fatal alert can
+   still be staged and drained to the transport.
+
+   The control is a span outside the buffer, a driver fault, which leaves the
+   layer established and still taking ciphertext."
+  (let ((record (sealed-record (handover-cipher 1) boomer::+content-type-application-data+
+                               (counting-payload 6)))
+        (seen nil))
+    (multiple-value-bind (layer fault)
+        (let ((layer (boomer::adopt-record-layer-from-tls-stream
+                      (make-handover-stream (boomer::octet-vector) 0))))
+          (values layer
+                  (call-with-decrypt-signalling
+                   'unlisted-record-fault
+                   (lambda ()
+                     (handler-case
+                         (handler-bind ((error (lambda (condition)
+                                                 (declare (ignore condition))
+                                                 (setf seen (boomer::record-layer-readiness layer)))))
+                           (boomer::record-layer-feed-ciphertext layer record)
+                           nil)
+                       (error (condition) condition))))))
+      (is (typep fault 'unlisted-record-fault)
+          "The fault is raised from inside the feed")
+      (is (not (typep fault 'boomer:tls-error))
+          "The fault raised is not a TLS-ERROR")
+      (is (member :failed seen)
+          "A handler reads :FAILED before the stack unwinds, got ~S" seen)
+      (is (readiness-equal layer '(:failed))
+          "The fault fails the layer, which owes nothing yet")
+      (is (typep (fed-condition layer (counting-payload 4)) 'boomer::tls-record-layer-ended)
+          "The feed refuses further ciphertext")
+      (is (zerop (boomer::record-layer-stage-alert
+                  layer boomer:+alert-level-fatal+ boomer:+alert-internal-error+))
+          "A fatal alert can still be staged")
+      (is (readiness-equal layer '(:failed :needs-write)))
+      (let ((sent (drain-to-transport layer)))
+        (is (> (length sent) 5)
+            "The staged alert reaches the transport")
+        (when (> (length sent) 5)
+          (is (equalp (list boomer::+content-type-alert+
+                            (boomer::octet-vector boomer:+alert-level-fatal+
+                                                  boomer:+alert-internal-error+))
+                      (multiple-value-list (open-sealed-record (handover-cipher 3) sent)))
+              "The octets on the transport are a fatal internal_error alert")))
+      (is (readiness-equal layer '(:failed))
+          "With the alert drained the layer reads failed alone")))
+  (let* ((layer (boomer::adopt-record-layer-from-tls-stream
+                 (make-handover-stream (boomer::octet-vector) 0)))
+         (record (sealed-record (handover-cipher 1) boomer::+content-type-application-data+
+                                (counting-payload 6)))
+         (fault (handler-case (progn (boomer::record-layer-feed-ciphertext
+                                      layer record :start 3 :end 900)
+                                     nil)
+                  (error (condition) condition))))
+    (is (eq :driver-fault (boomer::classify-record-fault fault))
+        "A span outside the buffer is a driver fault")
+    (is (readiness-equal layer '(:established :needs-read))
+        "A driver fault from the feed leaves the layer established")
+    (is (= (length record) (boomer::record-layer-feed-ciphertext layer record))
+        "After a driver fault the feed still takes a whole record")
+    (is (= 6 (boomer::record-layer-plaintext-available layer))
+        "After a driver fault the record's plaintext is held for the reader")))
 
 (defun run-record-tests ()
   "Run all record layer tests."

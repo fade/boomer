@@ -550,8 +550,12 @@
    Those faults are not all one class.  TLS-RECORD-ERROR covers what goes wrong
    with a record, which is the group worth answering with an alert.  Using this
    stream after the handover signals TLS-STREAM-SPENT, which is a mistake about
-   who owns the connection and is not under TLS-RECORD-ERROR.  A handler meant
-   to catch everything should be on TLS-ERROR.
+   who owns the connection and is not under TLS-RECORD-ERROR.  A caller's misuse
+   of a verb signals TLS-RECORD-LAYER-MISUSE, which is not a TLS-ERROR at all.
+   A handler meant to catch everything should be on ERROR.  For a caught
+   condition, CLASSIFY-RECORD-FAULT returns one of three answers: :ALERT with
+   the alert owed, :DRIVER-FAULT with no alert, or :UNCLASSIFIED with a fatal
+   internal_error.
 
    A known limitation, reasoned from the code and not yet reproduced against a
    peer: a post-handshake message that arrived alongside the last message of the
@@ -574,6 +578,11 @@
      :MAX-OUT-PLAINTEXT   is what the layer has always accepted; a caller
      :MAX-OUT-CIPHERTEXT  holding many connections at once can set them lower to
                           spend less memory per connection.
+     :MAX-EMPTY-RECORDS, :MAX-CONSECUTIVE-ALERTS
+                          the flood caps the fed path enforces.  They default
+                          to the limits the blocking stream enforces; see
+                          MAKE-RECORD-LAYER.
+     :MAX-KEY-UPDATES     stored and not yet enforced.
 
    Everything else the layer needs is taken from STREAM, and one rule covers all
    of it: what the stream supplies cannot also be passed here.  :READ-CIPHER,

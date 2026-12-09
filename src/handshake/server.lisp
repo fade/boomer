@@ -1006,6 +1006,11 @@
                  ;; Handle alerts
                  (when (= content-type +content-type-alert+)
                    (process-alert data (server-handshake-record-layer hs)))
+                 ;; RFC 8446 Section 5.1: nothing between the fragments of one
+                 ;; message, change_cipher_spec included.
+                 (check-handshake-not-interleaved (server-handshake-message-buffer hs)
+                                                  content-type
+                                                  (server-handshake-record-layer hs))
                  ;; Skip change_cipher_spec (compatibility) - just continue loop
                  (unless (= content-type +content-type-change-cipher-spec+)
                    ;; Must be handshake

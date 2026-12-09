@@ -1454,6 +1454,28 @@
                (record-layer-service-handshake-message layer message)))
     (check-size)))
 
+(defun check-handshake-not-interleaved (buffer content-type record-layer)
+  "Refuse a record of CONTENT-TYPE, already opened, when it is not handshake and
+   BUFFER, a handshake reassembly buffer, holds part of a message.  RFC 8446
+   Section 5.1 forbids any other record between the fragments of one handshake
+   message.  Returns NIL when the record may proceed.
+
+   Signals TLS-HANDSHAKE-INTERLEAVED otherwise.  When RECORD-LAYER is non-NIL, a
+   fatal unexpected_message alert is written on it first, and a failed write is
+   ignored; with NIL, no alert is written and the caller stages one."
+  (when (and (/= content-type +content-type-handshake+)
+             (plusp (length (or buffer #()))))
+    (when record-layer
+      (ignore-errors
+        (record-layer-write-alert record-layer
+                                  +alert-level-fatal+
+                                  +alert-unexpected-message+)))
+    (error 'tls-handshake-interleaved
+           :content-type content-type
+           :message (format nil ":UNEXPECTED_RECORD: Content type ~D inside a fragmented handshake message"
+                            content-type)))
+  nil)
+
 (defun record-layer-hold-inbound (layer content-type plaintext)
   "Put the finished PLAINTEXT of one record where a reader will look for it.
 
@@ -1473,10 +1495,20 @@
    the caller and so cannot be counted by it.  Signals TLS-RECORD-FLOOD for the
    empty application-data record or the alert record one past its cap; the
    refused record is not held.  A non-empty application-data record restarts
-   all three counts: empty records, alert records, and KeyUpdate messages."
+   all three counts: empty records, alert records, and KeyUpdate messages.
+
+   While the reassembly buffer holds part of a handshake message, a record other
+   than handshake signals TLS-HANDSHAKE-INTERLEAVED before any other check, and
+   is neither held nor counted (RFC 8446 Section 5.1).  The exception is an
+   alert of two octets whose level octet is fatal: it is held as at any other
+   time, so the driver reads the peer's alert.  Only the level octet is read."
   (declare (type record-layer layer)
            (type fixnum content-type)
            (type octet-vector plaintext))
+  (unless (and (= content-type +content-type-alert+)
+               (= (length plaintext) 2)
+               (= (aref plaintext 0) +alert-level-fatal+))
+    (check-handshake-not-interleaved (record-layer-in-handshake layer) content-type nil))
   (let ((limit (min (record-layer-max-in-plaintext layer) +max-record-size+)))
     (declare (type fixnum limit))
     (when (> (length plaintext) limit)
@@ -1541,6 +1573,13 @@
         ;; but middleboxes still expect to see it, so peers still send it.  The
         ;; count is what stops an endless stream of them.
         ((= content-type +content-type-change-cipher-spec+)
+         ;; Refused before it is counted when it splits a handshake message.
+         (check-handshake-not-interleaved (record-layer-in-handshake layer) content-type nil)
+         ;; A layer with a SIDE exists only after the handshake, and RFC 8446
+         ;; Section 5 forbids change_cipher_spec after the peer's Finished.
+         (when (record-layer-side layer)
+           (error 'tls-handshake-error
+                  :message ":UNEXPECTED_RECORD: change_cipher_spec after the handshake"))
          (incf (record-layer-ccs-count layer))
          (when (> (record-layer-ccs-count layer) +max-ccs-messages+)
            (error 'tls-handshake-error
@@ -1686,7 +1725,9 @@
    here: a NewSessionTicket at a client is cached, and
    RECORD-LAYER-TICKETS-CACHED counts it; a KeyUpdate rekeys the read side and,
    when it asks, stages a KeyUpdate in reply; any other handshake message fails
-   the layer.  A layer whose SIDE is NIL holds each handshake record here whole.
+   the layer.  It never holds change_cipher_spec either: one fails the layer
+   with TLS-HANDSHAKE-ERROR.  A layer whose SIDE is NIL holds each handshake
+   record, and each change_cipher_spec record, here whole.
    ADOPT-RECORD-LAYER-FROM-TLS-STREAM gives a SIDE to the layer it returns for a
    client or server stream.
 
@@ -1769,6 +1810,7 @@
     (tls-decode-error :alert #.+alert-level-fatal+ #.+alert-decode-error+)
     (tls-incomplete-record-error :alert #.+alert-level-fatal+ #.+alert-decode-error+)
     (tls-handshake-error :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
+    (tls-handshake-interleaved :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
     (tls-mac-error :alert #.+alert-level-fatal+ #.+alert-bad-record-mac+)
     (tls-crypto-error :alert #.+alert-level-fatal+ #.+alert-internal-error+)
     (tls-record-flood :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)

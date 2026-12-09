@@ -313,12 +313,21 @@
                                  :write key iv cipher-suite))))
 
 (defun tls-stream-fill-buffer (stream)
-  "Read more data from the record layer into the input buffer."
+  "Read more data from the record layer into the input buffer.
+
+   While the handshake reassembly buffer holds part of a message, a record other
+   than handshake writes a fatal unexpected_message alert and signals
+   TLS-HANDSHAKE-INTERLEAVED before anything is delivered or counted.  An alert
+   record goes through PROCESS-ALERT first, so a fatal alert or close_notify
+   ends the connection as at any other time."
   (handler-case
       (multiple-value-bind (content-type data)
           (record-layer-read (tls-stream-record-layer stream))
         (case content-type
           (#.+content-type-application-data+
+           (check-handshake-not-interleaved (tls-stream-handshake-message-buffer stream)
+                                            content-type
+                                            (tls-stream-record-layer stream))
            ;; Check for empty records (DoS prevention)
            (cond ((zerop (length data))
                  (incf (tls-stream-empty-record-count stream))
@@ -336,6 +345,10 @@
            ;; process-alert will error on most alerts, but returns nil for
            ;; user_canceled warnings which should be ignored
            (process-alert data (tls-stream-record-layer stream))
+           ;; A warning that splits a handshake message is refused, not skipped.
+           (check-handshake-not-interleaved (tls-stream-handshake-message-buffer stream)
+                                            content-type
+                                            (tls-stream-record-layer stream))
            ;; If we get here, the alert was ignored (user_canceled)
            ;; Track consecutive warning alerts to prevent DoS
            (incf (tls-stream-warning-alert-count stream))
@@ -386,6 +399,9 @@
            ;; Recursively try to get more data
            (tls-stream-fill-buffer stream))
           (otherwise
+           (check-handshake-not-interleaved (tls-stream-handshake-message-buffer stream)
+                                            content-type
+                                            (tls-stream-record-layer stream))
            (record-layer-write-alert (tls-stream-record-layer stream)
                                      +alert-level-fatal+
                                      +alert-unexpected-message+)

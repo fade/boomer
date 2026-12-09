@@ -56,6 +56,16 @@
                      (tls-error-message condition))))
   (:documentation "Error during TLS handshake"))
 
+(define-condition tls-handshake-interleaved (tls-handshake-error)
+  ((content-type :initarg :content-type
+                 :initform nil
+                 :reader tls-handshake-interleaved-content-type))
+  (:documentation "A record other than handshake arrived while a reassembly buffer held
+   part of a handshake message.  RFC 8446 Section 5.1 forbids any other record
+   between the fragments of one handshake message, and the answer is a fatal
+   unexpected_message alert.  CONTENT-TYPE is the type of the refused record:
+   the inner type for a protected record, the outer type otherwise."))
+
 ;;;; Certificate Errors
 
 (define-condition tls-certificate-error (tls-error)

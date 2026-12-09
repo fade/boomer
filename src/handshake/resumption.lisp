@@ -46,33 +46,59 @@
 (defvar *session-ticket-cache* (make-hash-table :test 'equal)
   "Cache of session tickets keyed by hostname.")
 
-(defvar *session-ticket-cache-lock* nil
-  "Lock for thread-safe access to ticket cache (if available).")
+(defvar *session-ticket-cache-lock* (bt:make-lock "session-ticket-cache-lock")
+  "Lock held across every read and mutation of *SESSION-TICKET-CACHE*.")
 
 (defun session-ticket-cache-get (hostname)
-  "Get a valid session ticket for HOSTNAME, or NIL if none available."
+  "Get a valid session ticket for HOSTNAME, or NIL if none available.
+   An expired ticket is removed from the cache, so the lookup is a mutation
+   and runs under *SESSION-TICKET-CACHE-LOCK*."
+  (bt:with-lock-held (*session-ticket-cache-lock*)
+    (let ((ticket (gethash hostname *session-ticket-cache*)))
+      (when ticket
+        ;; Check if ticket is still valid
+        (let* ((now (get-internal-real-time))
+               (age-ms (/ (* 1000 (- now (session-ticket-received-at ticket)))
+                          internal-time-units-per-second)))
+          (cond ((< age-ms (* 1000 (session-ticket-lifetime ticket))) ticket)
+                (t
+                 (remhash hostname *session-ticket-cache*)
+                 nil)))))))
+
+(defun session-ticket-cache-put (hostname ticket)
+  "Store a session ticket for HOSTNAME, under *SESSION-TICKET-CACHE-LOCK*."
+  (bt:with-lock-held (*session-ticket-cache-lock*)
+    (setf (session-ticket-hostname ticket) hostname)
+    (setf (session-ticket-received-at ticket) (get-internal-real-time))
+    (setf (gethash hostname *session-ticket-cache*) ticket)))
+
+(defun session-ticket-cache-clear (&optional hostname)
+  "Clear session tickets. If HOSTNAME is provided, only clear that one.
+   Runs under *SESSION-TICKET-CACHE-LOCK*."
+  (bt:with-lock-held (*session-ticket-cache-lock*)
+    (if hostname
+        (remhash hostname *session-ticket-cache*)
+        (clrhash *session-ticket-cache*))))
+
+(defun %session-ticket-cache-get-unlocked (hostname)
+  "SESSION-TICKET-CACHE-GET without *SESSION-TICKET-CACHE-LOCK*.
+   The control arm of the concurrency tests; no shipped code calls it."
   (let ((ticket (gethash hostname *session-ticket-cache*)))
     (when ticket
-      ;; Check if ticket is still valid
       (let* ((now (get-internal-real-time))
              (age-ms (/ (* 1000 (- now (session-ticket-received-at ticket)))
                         internal-time-units-per-second)))
         (cond ((< age-ms (* 1000 (session-ticket-lifetime ticket))) ticket)
-      (t
-              (remhash hostname *session-ticket-cache*)
-              nil))))))
+              (t
+               (remhash hostname *session-ticket-cache*)
+               nil))))))
 
-(defun session-ticket-cache-put (hostname ticket)
-  "Store a session ticket for HOSTNAME."
+(defun %session-ticket-cache-put-unlocked (hostname ticket)
+  "SESSION-TICKET-CACHE-PUT without *SESSION-TICKET-CACHE-LOCK*.
+   The control arm of the concurrency tests; no shipped code calls it."
   (setf (session-ticket-hostname ticket) hostname)
   (setf (session-ticket-received-at ticket) (get-internal-real-time))
   (setf (gethash hostname *session-ticket-cache*) ticket))
-
-(defun session-ticket-cache-clear (&optional hostname)
-  "Clear session tickets. If HOSTNAME is provided, only clear that one."
-  (if hostname
-      (remhash hostname *session-ticket-cache*)
-      (clrhash *session-ticket-cache*)))
 
 ;;;; PSK Derivation
 ;;;
@@ -204,8 +230,21 @@
    Should be set to a 32-byte random key on server startup.
    If nil, a random key is generated on first use.")
 
+(defvar *server-ticket-key-lock* (bt:make-lock "server-ticket-key-lock")
+  "Lock held while ENSURE-SERVER-TICKET-KEY tests and sets *SERVER-TICKET-KEY*.")
+
 (defun ensure-server-ticket-key ()
-  "Ensure the server ticket key is initialized."
+  "Return *SERVER-TICKET-KEY*, first setting it to a random 32-octet key if NIL.
+   The test and the assignment run under *SERVER-TICKET-KEY-LOCK*, so
+   concurrent first calls all return the one key that is stored."
+  (bt:with-lock-held (*server-ticket-key-lock*)
+    (unless *server-ticket-key*
+      (setf *server-ticket-key* (random-bytes 32)))
+    *server-ticket-key*))
+
+(defun %ensure-server-ticket-key-unlocked ()
+  "ENSURE-SERVER-TICKET-KEY without *SERVER-TICKET-KEY-LOCK*.
+   The control arm of the concurrency tests; no shipped code calls it."
   (unless *server-ticket-key*
     (setf *server-ticket-key* (random-bytes 32)))
   *server-ticket-key*)

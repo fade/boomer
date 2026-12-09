@@ -1835,6 +1835,11 @@
                  ;; Handle alerts
                  (when (= content-type +content-type-alert+)
                    (process-alert data (client-handshake-record-layer hs)))
+                 ;; RFC 8446 Section 5.1: nothing between the fragments of one
+                 ;; message, change_cipher_spec included.
+                 (check-handshake-not-interleaved (client-handshake-message-buffer hs)
+                                                  content-type
+                                                  (client-handshake-record-layer hs))
                  ;; Skip change_cipher_spec (compatibility) - just continue loop
                  (unless (= content-type +content-type-change-cipher-spec+)
                    ;; Must be handshake
@@ -1934,18 +1939,20 @@
          (handler-bind
              ((tls-handshake-error
                 (lambda (e)
-                  ;; Send appropriate alert based on error type
-                  (ignore-errors
-                    (let ((msg (tls-error-message e)))
-                      (record-layer-write-alert (client-handshake-record-layer hs)
-                                                +alert-level-fatal+
-                                                (cond
-                                                  ;; Duplicate of KNOWN extension → illegal_parameter
-                                                  ;; Duplicate of UNKNOWN extension (65535) → decode_error
-                                                  ((and (search ":DUPLICATE_EXTENSION:" msg)
-                                                        (not (search "65535" msg)))
-                                                   +alert-illegal-parameter+)
-                                                  (t +alert-decode-error+)))))))
+                  ;; Send appropriate alert based on error type.  An
+                  ;; interleaved record has had its alert written already.
+                  (unless (typep e 'tls-handshake-interleaved)
+                    (ignore-errors
+                      (let ((msg (tls-error-message e)))
+                        (record-layer-write-alert (client-handshake-record-layer hs)
+                                                  +alert-level-fatal+
+                                                  (cond
+                                                    ;; Duplicate of KNOWN extension → illegal_parameter
+                                                    ;; Duplicate of UNKNOWN extension (65535) → decode_error
+                                                    ((and (search ":DUPLICATE_EXTENSION:" msg)
+                                                          (not (search "65535" msg)))
+                                                     +alert-illegal-parameter+)
+                                                    (t +alert-decode-error+))))))))
               (tls-crypto-error
                 (lambda (e)
                   ;; Send illegal_parameter for key exchange errors
@@ -2101,6 +2108,11 @@
                  ;; Handle alerts
                  (when (= content-type +content-type-alert+)
                    (process-alert data (client-handshake-record-layer hs)))
+                 ;; RFC 8446 Section 5.1: nothing between the fragments of one
+                 ;; message, change_cipher_spec included.
+                 (check-handshake-not-interleaved (client-handshake-message-buffer hs)
+                                                  content-type
+                                                  (client-handshake-record-layer hs))
                  ;; Skip change_cipher_spec (compatibility) - just continue loop
                  (unless (= content-type +content-type-change-cipher-spec+)
                    ;; Must be handshake

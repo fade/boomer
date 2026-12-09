@@ -1900,6 +1900,12 @@
      boomer::tls-handshake-error :alert 2 10)
     ("record-layer-install-keys, record-layer-advance-traffic-key: key already in use, or no traffic secret"
      boomer::tls-crypto-error :alert 2 80)
+    ("record-layer-hold-inbound: record other than handshake inside a fragmented handshake message"
+     boomer::tls-handshake-interleaved :alert 2 10)
+    ("record-layer-complete-inbound-record: change_cipher_spec inside a fragmented handshake message"
+     boomer::tls-handshake-interleaved :alert 2 10)
+    ("record-layer-complete-inbound-record: change_cipher_spec on a layer with a side"
+     boomer::tls-handshake-error :alert 2 10)
     ;; The driver's own misuse: no alert is owed and the layer is unchanged.
     ("record-layer-submit-plaintext: second submission while one drains"
      boomer::tls-output-in-flight :driver-fault nil nil)

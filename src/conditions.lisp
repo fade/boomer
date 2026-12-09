@@ -353,6 +353,22 @@
    RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the time a handler
    runs."))
 
+(define-condition tls-post-handshake-unserviced (tls-record-error)
+  ((message-type :initarg :message-type
+                 :initform nil
+                 :reader tls-post-handshake-unserviced-message-type))
+  (:report (lambda (condition stream)
+             (format stream
+                     "TLS post-handshake message not serviced by the record layer: ~
+                      handshake type ~D."
+                     (tls-post-handshake-unserviced-message-type condition))))
+  (:documentation "A fed post-handshake message is legal, and the record layer cannot
+   act on it.  MESSAGE-TYPE is the handshake message type.  Signalled for a
+   KeyUpdate: the peer changes keys on sending one, so no later record from it
+   authenticates under the keys the layer holds.  Signalled from
+   RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the time a handler
+   runs."))
+
 (define-condition tls-record-layer-misuse (simple-error)
   ()
   (:documentation "Signalled when the caller of a record engine verb passes arguments

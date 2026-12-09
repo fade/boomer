@@ -158,6 +158,9 @@
    #:record-layer-output-remaining
    #:record-layer-transport-eof-p
 
+   ;; Record engine: how many NewSessionTickets a layer has cached
+   #:record-layer-tickets-cached
+
    ;; Record engine: what is left of a stream that has been handed over
    #:tls-stream-spent-p
 

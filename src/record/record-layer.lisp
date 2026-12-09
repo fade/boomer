@@ -293,7 +293,27 @@
   (max-consecutive-alerts +max-warning-alerts+ :type (and fixnum unsigned-byte))
   (max-key-updates +max-key-updates+ :type (and fixnum unsigned-byte))
   (empty-record-count 0 :type fixnum)
-  (alert-count 0 :type fixnum))
+  (alert-count 0 :type fixnum)
+  ;; Post-handshake service state, set by ADOPT-RECORD-LAYER.  SIDE is :CLIENT
+  ;; or :SERVER.  NIL marks a layer that services no handshake message and
+  ;; holds each handshake record whole for RECORD-LAYER-TAKE-MESSAGE.
+  (side nil :type (member nil :client :server))
+  ;; The peer's and this side's application traffic secrets.  Each is a vector
+  ;; this layer allocated, never one the key schedule holds, and the layer holds
+  ;; no reference to the schedule: the spent stream's schedule and this layer
+  ;; share no secret state that a KeyUpdate on either could advance.
+  (read-traffic-secret nil :type (or null octet-vector))
+  (write-traffic-secret nil :type (or null octet-vector))
+  ;; What caching a NewSessionTicket needs, on a client: the resumption master
+  ;; secret, also a vector this layer allocated, and the two hostnames the
+  ;; blocking stream passes.  TICKET-COUNT counts tickets cached.
+  (resumption-secret nil :type (or null octet-vector))
+  (ticket-hostname nil :type (or null string))
+  (ticket-verified-hostname nil :type (or null string))
+  (ticket-count 0 :type fixnum)
+  ;; Handshake octets received and not yet a whole message.  Adoption moves in
+  ;; the part the blocking stream had reassembled.
+  (in-handshake nil :type (or null (vector octet))))
 
 (declaim (inline record-layer-in-content-type
                  record-layer-in-version
@@ -367,8 +387,12 @@
 ;;; build a cipher.  A caller holding only key material cannot reach it at all,
 ;;; which is the point: avoiding the reset is not something a later reader has
 ;;; to know about in order to get right.
+
 (defun adopt-record-layer (stream &key read-cipher write-cipher cipher-suite
                                        in-plaintext (in-plaintext-start 0)
+                                       side read-traffic-secret write-traffic-secret
+                                       resumption-secret ticket-hostname
+                                       ticket-verified-hostname in-handshake
                                        (max-send-fragment +max-record-size+)
                                        request-context
                                        (max-in-ciphertext +max-record-size-with-padding+)
@@ -391,6 +415,14 @@
    handshake leaves behind: whole records were consumed, so no partial record
    is outstanding.
 
+   SIDE, :CLIENT or :SERVER, enables post-handshake message service; NIL leaves
+   handshake records to RECORD-LAYER-TAKE-MESSAGE whole.  READ-TRAFFIC-SECRET
+   and WRITE-TRAFFIC-SECRET are the peer's and this side's application traffic
+   secrets.  RESUMPTION-SECRET, TICKET-HOSTNAME, and TICKET-VERIFIED-HOSTNAME
+   are what caching a NewSessionTicket needs.  The three secrets are copied into
+   fresh vectors, and the layer keeps no reference to the vectors passed.
+   IN-HANDSHAKE is a partly reassembled handshake message, taken by reference.
+
    The remaining arguments carry the meanings they have for MAKE-RECORD-LAYER."
   (unless (aead-cipher-p read-cipher)
     (error "adopt-record-layer: READ-CIPHER must be a live AEAD-CIPHER, got ~S."
@@ -403,30 +435,46 @@
   (unless (<= 0 in-plaintext-start (length (or in-plaintext #())))
     (error "adopt-record-layer: IN-PLAINTEXT-START ~S lies outside IN-PLAINTEXT."
            in-plaintext-start))
-  (%make-record-layer :stream stream
-                      :read-cipher read-cipher
-                      :write-cipher write-cipher
-                      :cipher-suite (or cipher-suite
-                                        (aead-cipher-cipher-suite read-cipher))
-                      :max-send-fragment max-send-fragment
-                      :request-context request-context
-                      :max-in-ciphertext max-in-ciphertext
-                      :max-in-plaintext max-in-plaintext
-                      :max-out-plaintext max-out-plaintext
-                      :max-out-ciphertext max-out-ciphertext
-                      :max-empty-records max-empty-records
-                      :max-consecutive-alerts max-consecutive-alerts
-                      :max-key-updates max-key-updates
-                      ;; Idle inbound ciphertext cursors, stated here rather
-                      ;; than left to the slot defaults, so the assumption is
-                      ;; visible at the point the layer is built.
-                      :in-phase :idle
-                      :in-header 0
-                      :in-header-seen 0
-                      :in-body nil
-                      :in-body-filled 0
-                      :in-plaintext in-plaintext
-                      :in-plaintext-start in-plaintext-start))
+  (check-type side (member nil :client :server))
+  (check-type read-traffic-secret (or null octet-vector))
+  (check-type write-traffic-secret (or null octet-vector))
+  (check-type resumption-secret (or null octet-vector))
+  (check-type ticket-hostname (or null string))
+  (check-type ticket-verified-hostname (or null string))
+  (check-type in-handshake (or null (vector octet)))
+  (flet ((own-copy (secret)
+           (and secret (copy-seq secret))))
+    (%make-record-layer :stream stream
+                        :read-cipher read-cipher
+                        :write-cipher write-cipher
+                        :cipher-suite (or cipher-suite
+                                          (aead-cipher-cipher-suite read-cipher))
+                        :max-send-fragment max-send-fragment
+                        :request-context request-context
+                        :max-in-ciphertext max-in-ciphertext
+                        :max-in-plaintext max-in-plaintext
+                        :max-out-plaintext max-out-plaintext
+                        :max-out-ciphertext max-out-ciphertext
+                        :max-empty-records max-empty-records
+                        :max-consecutive-alerts max-consecutive-alerts
+                        :max-key-updates max-key-updates
+                        ;; Idle inbound ciphertext cursors, stated here rather
+                        ;; than left to the slot defaults, so the assumption is
+                        ;; visible at the point the layer is built.
+                        :in-phase :idle
+                        :in-header 0
+                        :in-header-seen 0
+                        :in-body nil
+                        :in-body-filled 0
+                        :in-plaintext in-plaintext
+                        :in-plaintext-start in-plaintext-start
+                        :side side
+                        :read-traffic-secret (own-copy read-traffic-secret)
+                        :write-traffic-secret (own-copy write-traffic-secret)
+                        :resumption-secret (own-copy resumption-secret)
+                        :ticket-hostname ticket-hostname
+                        :ticket-verified-hostname ticket-verified-hostname
+                        :in-handshake in-handshake)))
 
 ;;; Serving the plaintext held in IN-PLAINTEXT.
 ;;;
@@ -1151,12 +1199,89 @@
     (setf (record-layer-in-body-filled layer) 0
           (record-layer-in-phase layer) :body)))
 
+;;;; Post-handshake messages
+;;;
+;;; A layer with a SIDE services the handshake messages the peer may send in
+;;; the data phase, by the route the blocking stream uses.  What that route
+;;; needs, the resumption secret and the hostnames, crossed at adoption with
+;;; the two application traffic secrets, and none of it has an external name.
+;;; A serviced message is never held for RECORD-LAYER-TAKE-MESSAGE.
+
+(defun record-layer-service-handshake-message (layer message)
+  "Act on MESSAGE, one whole handshake message with its header, received by
+   LAYER after the handshake.
+
+   A NewSessionTicket at a client is parsed and cached by
+   PROCESS-NEW-SESSION-TICKET, the blocking stream's route, which holds the
+   ticket cache lock; RECORD-LAYER-TICKETS-CACHED counts it.  Nothing is cached
+   without a resumption secret and a hostname, as on the blocking stream.
+
+   Signals TLS-POST-HANDSHAKE-UNSERVICED for a KeyUpdate.  Signals
+   TLS-HANDSHAKE-ERROR for a NewSessionTicket at a server and for any other
+   type.  A client never sends a NewSessionTicket.  A CertificateRequest is
+   legal after the handshake only when the client offered post_handshake_auth,
+   and this library's client never offers it.  Parsing a
+   NewSessionTicket signals TLS-DECODE-ERROR or TLS-HANDSHAKE-ERROR for a
+   malformed one."
+  (declare (type record-layer layer))
+  (let ((type (aref message 0)))
+    (cond ((and (= type +handshake-new-session-ticket+)
+                (eq (record-layer-side layer) :client))
+           (let ((ticket (handshake-message-body (parse-handshake-message message)))
+                 (secret (record-layer-resumption-secret layer))
+                 (hostname (record-layer-ticket-hostname layer)))
+             (when (and secret hostname)
+               (process-new-session-ticket ticket secret
+                                           (record-layer-cipher-suite layer)
+                                           hostname
+                                           (record-layer-ticket-verified-hostname layer))
+               (incf (record-layer-ticket-count layer)))))
+          ((= type +handshake-key-update+)
+           (error 'tls-post-handshake-unserviced
+                  :content-type +content-type-handshake+
+                  :message-type type))
+          (t
+           (error 'tls-handshake-error
+                  :message (format nil ":UNEXPECTED_MESSAGE: ~A received by a ~(~A~) after the handshake"
+                                   (handshake-message-name type)
+                                   (record-layer-side layer)))))))
+
+(defun record-layer-service-handshake (layer fragment)
+  "Add FRAGMENT, the plaintext of one handshake record, to LAYER's reassembly
+   buffer, and service every whole message the buffer then holds, in order.
+   What remains is the start of a message the next handshake record continues.
+
+   Signals TLS-DECODE-ERROR for an empty FRAGMENT, and TLS-HANDSHAKE-ERROR when
+   a message header declares more than *MAX-HANDSHAKE-MESSAGE-SIZE*, checked as
+   soon as the header is buffered, as on the blocking stream.  Conditions from
+   RECORD-LAYER-SERVICE-HANDSHAKE-MESSAGE pass through."
+  (declare (type record-layer layer)
+           (type octet-vector fragment))
+  (when (zerop (length fragment))
+    (error 'tls-decode-error
+           :message ":DECODE_ERROR: Zero-length handshake record"))
+  (flet ((check-size ()
+           ;; NIL in place of a record layer: this layer stages no alert itself.
+           (check-handshake-buffer-size (record-layer-in-handshake layer) nil
+                                        :max-body-size *max-handshake-message-size*)))
+    (setf (record-layer-in-handshake layer)
+          (handshake-buffer-append (record-layer-in-handshake layer) fragment))
+    (check-size)
+    (loop while (handshake-buffer-has-complete-message-p (record-layer-in-handshake layer))
+          do (multiple-value-bind (message remaining)
+                 (handshake-buffer-extract-message (record-layer-in-handshake layer))
+               (setf (record-layer-in-handshake layer) remaining)
+               (record-layer-service-handshake-message layer message)))
+    (check-size)))
+
 (defun record-layer-hold-inbound (layer content-type plaintext)
   "Put the finished PLAINTEXT of one record where a reader will look for it.
 
    Application data joins the plaintext RECORD-LAYER-TAKE-PLAINTEXT serves, so a
    reader takes octets and never has to know how many records they arrived in.
-   Anything else is kept whole and apart for RECORD-LAYER-TAKE-MESSAGE.  An
+   On a layer with a SIDE, a handshake record goes to
+   RECORD-LAYER-SERVICE-HANDSHAKE and is not held.  Anything else is kept whole
+   and apart for RECORD-LAYER-TAKE-MESSAGE.  An
    application-data record carrying nothing is dropped rather than held: it
    delivers no octets, and holding an empty vector would stall the feed until
    somebody took a payload that does not exist.
@@ -1188,6 +1313,9 @@
                        :content-type content-type
                        :kind :empty-records
                        :limit (record-layer-max-empty-records layer)))))
+        ((and (= content-type +content-type-handshake+)
+              (record-layer-side layer))
+         (record-layer-service-handshake layer plaintext))
         (t
          (when (and (= content-type +content-type-alert+)
                     (> (incf (record-layer-alert-count layer))
@@ -1281,7 +1409,9 @@
 
    Finishing a record decrypts it and leaves the plaintext for
    RECORD-LAYER-TAKE-PLAINTEXT or, when it is not application data,
-   RECORD-LAYER-TAKE-MESSAGE.
+   RECORD-LAYER-TAKE-MESSAGE.  On a layer with a SIDE a handshake record
+   is serviced instead and held for neither; see
+   RECORD-LAYER-SERVICE-HANDSHAKE.
 
    An empty hand-over is not an end of file.  It says the transport had nothing
    this time round, takes nothing, and changes nothing; only
@@ -1365,10 +1495,17 @@
   "The finished record LAYER is holding that is not application data, as
    (VALUES content-type plaintext), or (VALUES NIL NIL) when it holds none.
 
-   Alerts and post-handshake messages such as NewSessionTicket and KeyUpdate
-   still arrive during the data phase, and they come out here rather than in the
-   application's byte stream, where nothing downstream could tell them from
-   payload.  The content type is the inner one for a record that was encrypted.
+   Alerts still arrive during the data phase, and they come out here rather than
+   in the application's byte stream, where nothing downstream could tell them
+   from payload.  The content type is the inner one for a record that was
+   encrypted.
+
+   A layer with a SIDE services handshake records itself and never holds one
+   here: a NewSessionTicket at a client is cached, and
+   RECORD-LAYER-TICKETS-CACHED counts it; any other handshake message fails the
+   layer.  A layer whose SIDE is NIL holds each handshake record here whole.
+   ADOPT-RECORD-LAYER-FROM-TLS-STREAM gives a SIDE to the layer it returns for a
+   client or server stream.
 
    Taking the record releases it and lets the feed run again.  Until it is taken
    RECORD-LAYER-FEED-CIPHERTEXT consumes nothing: the layer holds one finished
@@ -1383,6 +1520,13 @@
           (setf (record-layer-in-message layer) nil
                 (record-layer-in-message-content-type layer) 0)
           (values content-type message)))))
+
+(defun record-layer-tickets-cached (layer)
+  "How many NewSessionTicket messages LAYER has received and put in the session
+   ticket cache.  A driver compares it before and after a feed to learn that a
+   ticket arrived.  Side-effect free."
+  (declare (type record-layer layer))
+  (record-layer-ticket-count layer))
 
 (defun record-layer-note-transport-eof (layer)
   "Tell LAYER that the transport is closed and no further octets can arrive.
@@ -1445,6 +1589,7 @@
     (tls-mac-error :alert #.+alert-level-fatal+ #.+alert-bad-record-mac+)
     (tls-crypto-error :alert #.+alert-level-fatal+ #.+alert-internal-error+)
     (tls-record-flood :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
+    (tls-post-handshake-unserviced :alert #.+alert-level-fatal+ #.+alert-internal-error+)
     (tls-output-in-flight :driver-fault nil nil)
     (tls-output-ack-overrun :driver-fault nil nil)
     (tls-record-layer-ended :driver-fault nil nil)

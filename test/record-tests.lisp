@@ -1022,6 +1022,9 @@
                     "RECORD-LAYER-OUTPUT-PENDING-P"
                     "RECORD-LAYER-OUTPUT-REMAINING"
                     "RECORD-LAYER-TRANSPORT-EOF-P"
+                    ;; How many NewSessionTickets the layer has cached, which
+                    ;; is how a driver learns one arrived.
+                    "RECORD-LAYER-TICKETS-CACHED"
                     ;; Whether the stream that was handed over still owns
                     ;; anything.
                     "TLS-STREAM-SPENT-P"
@@ -1068,7 +1071,23 @@
                     "RECORD-LAYER-STREAM"
                     "RECORD-LAYER-INSTALL-KEYS"
                     "RECORD-LAYER-READ-CIPHER"
-                    "RECORD-LAYER-WRITE-CIPHER"))
+                    "RECORD-LAYER-WRITE-CIPHER"
+                    ;; The state adoption carries for post-handshake messages,
+                    ;; one reader per slot:
+                    ;;   the two application traffic secrets;
+                    ;;   the resumption secret;
+                    ;;   the side;
+                    ;;   the two ticket hostnames;
+                    ;;   the ticket count;
+                    ;;   the handshake reassembly buffer.
+                    "RECORD-LAYER-READ-TRAFFIC-SECRET"
+                    "RECORD-LAYER-WRITE-TRAFFIC-SECRET"
+                    "RECORD-LAYER-RESUMPTION-SECRET"
+                    "RECORD-LAYER-SIDE"
+                    "RECORD-LAYER-TICKET-HOSTNAME"
+                    "RECORD-LAYER-TICKET-VERIFIED-HOSTNAME"
+                    "RECORD-LAYER-TICKET-COUNT"
+                    "RECORD-LAYER-IN-HANDSHAKE"))
         (not-public '())
         (leaked '())
         (absent '()))
@@ -1093,7 +1112,7 @@
         (nreverse leaked))))
 
 (test handover-refuses-every-key-the-stream-supplies
-  "One rule, applied the same way five times: what the stream supplies cannot
+  "One rule, applied the same way to every key: what the stream supplies cannot
    also be passed in.
 
    Each of these names something the handover takes off the stream itself, so a
@@ -1101,32 +1120,79 @@
    them are the live ciphers, and getting those from anywhere but the stream is
    the hazard the whole design is arranged against: a cipher built fresh from
    the same key starts its sequence number at zero, which spends nonces the
-   connection has already used.
+   connection has already used.  Others are the traffic secrets and the inputs
+   a NewSessionTicket needs, which come from the handshake the stream ran.
 
    The point of the test is that the answer is the same every time.  Refusing
    some and quietly dropping others leaves a caller believing it installed
-   something it did not, and the belief is never corrected.
+   something it did not, and the belief is never corrected.  A refusal counts
+   only when it is the handover's own, naming the key: an unknown-keyword error
+   from further down is not one.
 
-   Each key is also checked to leave the stream unspent, since a refusal that
-   happened after the connection moved would be a refusal in name only."
-  (dolist (key '(:read-cipher :write-cipher :cipher-suite
-                 :in-plaintext :in-plaintext-start))
-    (let* ((payload (boomer::octet-vector 50 51 52))
-           (stream (make-handover-stream payload 0))
-           (value (ecase key
-                    ((:read-cipher :write-cipher) (handover-cipher 7))
-                    (:cipher-suite boomer:+tls-aes-128-gcm-sha256+)
-                    (:in-plaintext payload)
-                    (:in-plaintext-start 0)))
-           (refused (handler-case
-                        (progn (boomer::adopt-record-layer-from-tls-stream
-                                stream key value)
-                               nil)
-                      (error () t))))
-      (is (eq t refused)
-          "~S is refused rather than quietly ignored" key)
-      (is (not (boomer:tls-stream-spent-p stream))
-          "and the stream still owns its connection after refusing ~S" key))))
+   Each key is also checked to leave the stream unspent and still holding its
+   partial handshake message, since a refusal that happened after the
+   connection moved would be a refusal in name only.
+
+   The last arm checks the list itself: every keyword ADOPT-RECORD-LAYER accepts
+   is either one a caller may set or one refused here, so a keyword added to the
+   constructor and missing from the refusal fails."
+  (let ((refused-keys '(:read-cipher :write-cipher :cipher-suite
+                        :in-plaintext :in-plaintext-start
+                        :side :read-traffic-secret :write-traffic-secret
+                        :resumption-secret :ticket-hostname :ticket-verified-hostname
+                        :in-handshake))
+        (caller-keys '(:max-send-fragment :request-context
+                       :max-in-ciphertext :max-in-plaintext
+                       :max-out-plaintext :max-out-ciphertext
+                       :max-empty-records :max-consecutive-alerts :max-key-updates)))
+    (dolist (key refused-keys)
+      (let* ((payload (boomer::octet-vector 50 51 52))
+             (partial (boomer::octet-vector 4 0))
+             (stream (make-handover-stream payload 0))
+             (value (ecase key
+                      ((:read-cipher :write-cipher) (handover-cipher 7))
+                      (:cipher-suite boomer:+tls-aes-128-gcm-sha256+)
+                      (:in-plaintext payload)
+                      (:in-plaintext-start 0)
+                      (:side :client)
+                      ((:read-traffic-secret :write-traffic-secret :resumption-secret)
+                       (boomer::make-octet-vector 32 :initial-element 1))
+                      ((:ticket-hostname :ticket-verified-hostname) "refused.test")
+                      (:in-handshake (copy-seq partial))))
+             (refusal nil))
+        (setf (boomer::tls-stream-handshake-message-buffer stream)
+              (boomer::handshake-buffer-append nil partial))
+        (setf refusal
+              (handler-case
+                  (progn (boomer::adopt-record-layer-from-tls-stream stream key value)
+                         nil)
+                (error (condition) condition)))
+        (is (and (typep refusal 'simple-error)
+                 (not (typep refusal 'program-error))
+                 (member key (simple-condition-format-arguments refusal)))
+            "~S is refused by the handover, naming the key, got ~S" key refusal)
+        (is (not (boomer:tls-stream-spent-p stream))
+            "and the stream still owns its connection after refusing ~S" key)
+        (is (equalp partial (boomer::tls-stream-handshake-message-buffer stream))
+            "and the stream still holds its partial handshake message after refusing ~S"
+            key)))
+    (let ((accepted
+            (let ((after-key (member '&key (sb-kernel:%fun-lambda-list
+                                            #'boomer::adopt-record-layer))))
+              (loop for parameter in (rest after-key)
+                    until (member parameter lambda-list-keywords)
+                    collect (let ((name (if (consp parameter) (first parameter) parameter)))
+                              (if (consp name)
+                                  (first name)
+                                  (intern (symbol-name name) :keyword)))))))
+      (is (not (null accepted))
+          "ADOPT-RECORD-LAYER accepts keyword arguments")
+      (is (null (set-difference accepted (append refused-keys caller-keys)))
+          "Accepted by ADOPT-RECORD-LAYER and neither refused nor caller-set: ~S"
+          (set-difference accepted (append refused-keys caller-keys)))
+      (is (null (set-difference refused-keys accepted))
+          "Refused but not accepted by ADOPT-RECORD-LAYER: ~S"
+          (set-difference refused-keys accepted)))))
 
 (test a-spent-stream-cannot-be-revived-through-the-public-name
   "Asking whether a stream is spent is public; saying that it is not is nobody's
@@ -1797,6 +1863,20 @@
      boomer::tls-record-flood :alert 2 10)
     ("record-layer-hold-inbound: consecutive alert records over the cap"
      boomer::tls-record-flood :alert 2 10)
+    ("record-layer-service-handshake: empty handshake record"
+     boomer::tls-decode-error :alert 2 50)
+    ("check-handshake-buffer-size: message over *max-handshake-message-size*"
+     boomer::tls-handshake-error :alert 2 10)
+    ("record-layer-service-handshake-message: NewSessionTicket at a server"
+     boomer::tls-handshake-error :alert 2 10)
+    ("record-layer-service-handshake-message: type neither NewSessionTicket nor KeyUpdate"
+     boomer::tls-handshake-error :alert 2 10)
+    ("parse-handshake-message, parse-new-session-ticket, parse-extensions: malformed NewSessionTicket"
+     boomer::tls-decode-error :alert 2 50)
+    ("parse-new-session-ticket, parse-extensions, process-new-session-ticket: NewSessionTicket content refused"
+     boomer::tls-handshake-error :alert 2 10)
+    ("record-layer-service-handshake-message: KeyUpdate, which the layer does not service"
+     boomer::tls-post-handshake-unserviced :alert 2 80)
     ;; The driver's own misuse: no alert is owed and the layer is unchanged.
     ("record-layer-submit-plaintext: second submission while one drains"
      boomer::tls-output-in-flight :driver-fault nil nil)
@@ -1829,6 +1909,8 @@
     ("adopt-record-layer-from-tls-stream, adopt-record-layer: refused argument"
      simple-error :unclassified 2 80)
     ("adopt-record-layer: plaintext argument of the wrong type"
+     simple-type-error :unclassified 2 80)
+    ("adopt-record-layer: side, secret, hostname, or handshake buffer argument of the wrong type"
      simple-type-error :unclassified 2 80)))
 
 (define-condition unlisted-record-fault (error) ()
@@ -2208,6 +2290,313 @@
         "After a driver fault the feed still takes a whole record")
     (is (= 6 (boomer::record-layer-plaintext-available layer))
         "After a driver fault the record's plaintext is held for the reader")))
+
+;;;; Post-handshake messages on a layer with a SIDE
+
+;;; The handshake objects below are built directly, carrying only the fields
+;;; adoption reads.  The peer seals with its own copy of the layer's read keys,
+;;; HANDOVER-CIPHER 1, one object per connection so its sequence numbers match
+;;; the layer's.
+
+(defun post-handshake-key-schedule ()
+  "A key schedule holding distinct client and server application traffic
+   secrets and a resumption master secret."
+  (boomer::make-key-schedule
+   :cipher-suite boomer:+tls-aes-128-gcm-sha256+
+   :client-application-traffic-secret (boomer::make-octet-vector 32 :initial-element #x43)
+   :server-application-traffic-secret (boomer::make-octet-vector 32 :initial-element #x53)
+   :resumption-master-secret (boomer::make-octet-vector 32 :initial-element #x52)))
+
+(defun post-handshake-stream (&key (side :client) partial (hostname "post-handshake.test"))
+  "A finished stream for SIDE, :CLIENT or :SERVER, whose handshake object holds a
+   key schedule and, on a client, the inputs caching a NewSessionTicket needs.
+   PARTIAL, when non-NIL, is left in the stream's handshake reassembly buffer
+   as the blocking reader leaves a message it has only part of."
+  (let ((stream (make-handover-stream (boomer::octet-vector) 0))
+        (schedule (post-handshake-key-schedule)))
+    (when (eq side :server)
+      (change-class stream 'boomer::tls-server-stream))
+    (setf (boomer::tls-stream-handshake stream)
+          (if (eq side :client)
+              (boomer::make-client-handshake
+               :hostname hostname
+               :verified-hostname hostname
+               :selected-cipher-suite boomer:+tls-aes-128-gcm-sha256+
+               :key-schedule schedule
+               :resumption-master-secret
+               (boomer::key-schedule-resumption-master-secret schedule))
+              (boomer::make-server-handshake
+               :selected-cipher-suite boomer:+tls-aes-128-gcm-sha256+
+               :key-schedule schedule)))
+    (when partial
+      (setf (boomer::tls-stream-handshake-message-buffer stream)
+            (boomer::handshake-buffer-append nil partial)))
+    stream))
+
+(defun ticket-message (identity)
+  "A whole NewSessionTicket handshake message, header included, carrying
+   IDENTITY as its ticket."
+  (boomer::wrap-handshake-message
+   boomer::+handshake-new-session-ticket+
+   (boomer::serialize-new-session-ticket
+    (boomer::make-new-session-ticket :ticket-lifetime 7200
+                                     :ticket-age-add #x01020304
+                                     :ticket-nonce (boomer::octet-vector 0 1)
+                                     :ticket identity
+                                     :extensions nil))))
+
+(defun cached-ticket-fields (hostname)
+  "Every field of the ticket cached for HOSTNAME except its arrival time, or NIL
+   when none is cached."
+  (let ((ticket (boomer::session-ticket-cache-get hostname)))
+    (and ticket
+         (list (boomer::session-ticket-identity ticket)
+               (boomer::session-ticket-resumption-master-secret ticket)
+               (boomer::session-ticket-cipher-suite ticket)
+               (boomer::session-ticket-lifetime ticket)
+               (boomer::session-ticket-age-add ticket)
+               (boomer::session-ticket-nonce ticket)
+               (boomer::session-ticket-hostname ticket)
+               (boomer::session-ticket-verified-hostname ticket)
+               (boomer::session-ticket-max-early-data-size ticket)))))
+
+(defun layer-slot-values (layer)
+  "The value of every slot of LAYER."
+  (mapcar (lambda (slot)
+            (slot-value layer (sb-mop:slot-definition-name slot)))
+          (sb-mop:class-slots (class-of layer))))
+
+(defun feed-records (layer records)
+  "Offer each of RECORDS to LAYER once, in order.  Returns the condition the
+   first failing offer signals, or NIL when no offer signals."
+  (dolist (record records nil)
+    (let ((condition (fed-condition layer record)))
+      (when condition
+        (return condition)))))
+
+(test adopted-layer-holds-its-own-copies-of-the-traffic-secrets
+  "Adoption gives the layer the two application traffic secrets as fresh
+   vectors.  Each is equal in content to the key schedule's and is not the
+   schedule's own object, and filling it over in place leaves the schedule's
+   unchanged.  No slot of the layer holds the key schedule, the handshake
+   object, or any secret vector of the schedule.  The read secret is the
+   peer's: the server's on a client and the client's on a server.
+
+   The content comparison is the control for the identity checks: a layer
+   holding no secret, or the wrong one, fails it."
+  (dolist (side '(:client :server))
+    (let* ((stream (post-handshake-stream :side side))
+           (handshake (boomer::tls-stream-handshake stream))
+           (schedule (boomer::tls-stream-get-key-schedule stream))
+           (client-secret (boomer::key-schedule-client-application-traffic-secret schedule))
+           (server-secret (boomer::key-schedule-server-application-traffic-secret schedule))
+           (resumption (boomer::key-schedule-resumption-master-secret schedule))
+           (layer (boomer::adopt-record-layer-from-tls-stream stream))
+           (read (boomer::record-layer-read-traffic-secret layer))
+           (write (boomer::record-layer-write-traffic-secret layer)))
+      (is (equalp (if (eq side :client) server-secret client-secret) read)
+          "On the ~(~A~) the layer's read secret has the peer's secret as its content" side)
+      (is (equalp (if (eq side :client) client-secret server-secret) write)
+          "On the ~(~A~) the layer's write secret has its own secret as its content" side)
+      (is (and read (not (eq read client-secret)) (not (eq read server-secret)))
+          "On the ~(~A~) the layer's read secret is a fresh vector" side)
+      (is (and write (not (eq write client-secret)) (not (eq write server-secret)))
+          "On the ~(~A~) the layer's write secret is a fresh vector" side)
+      (let ((held (layer-slot-values layer)))
+        (dolist (object (list schedule handshake client-secret server-secret resumption))
+          (is (not (member object held :test #'eq))
+              "On the ~(~A~) no slot of the layer holds the ~(~A~)" side (type-of object))))
+      (when read (fill read 0))
+      (when write (fill write 0))
+      (is (equalp (boomer::make-octet-vector 32 :initial-element #x43) client-secret)
+          "On the ~(~A~) the schedule's client secret is unchanged by the layer's copies" side)
+      (is (equalp (boomer::make-octet-vector 32 :initial-element #x53) server-secret)
+          "On the ~(~A~) the schedule's server secret is unchanged by the layer's copies" side))))
+
+(test fragmented-ticket-is-cached-as-the-whole-ticket
+  "A NewSessionTicket split across two records produces the same cache entry as
+   the same ticket in one record, and as the blocking stream's servicing of it.
+   A serviced record is not held for RECORD-LAYER-TAKE-MESSAGE, and
+   RECORD-LAYER-TICKETS-CACHED counts the ticket.
+
+   The control is the first of the two records alone: a truncated ticket is not
+   cached, and the layer waits for the rest."
+  (let* ((host "post-handshake.test")
+         (message (ticket-message (boomer::octet-vector 7 7 7 7)))
+         (head (subseq message 0 9))
+         (tail (subseq message 9)))
+    (flet ((adopted ()
+             (boomer::session-ticket-cache-clear host)
+             (boomer::adopt-record-layer-from-tls-stream (post-handshake-stream))))
+      (unwind-protect
+           (let ((blocking nil) (whole nil) (split nil))
+             (boomer::session-ticket-cache-clear host)
+             (boomer::tls-stream-process-new-session-ticket
+              (post-handshake-stream)
+              (boomer::handshake-message-body (boomer::parse-handshake-message message)))
+             (setf blocking (cached-ticket-fields host))
+             (is (not (null blocking))
+                 "The blocking stream caches the ticket")
+             (let ((layer (adopted))
+                   (peer (handover-cipher 1)))
+               (is (null (feed-records
+                          layer (list (sealed-record peer boomer::+content-type-handshake+ message))))
+                   "A ticket in one record is taken without a fault")
+               (setf whole (cached-ticket-fields host))
+               (is (eql 1 (boomer::record-layer-tickets-cached layer))
+                   "A ticket in one record is counted")
+               (is (not (boomer::record-layer-message-available-p layer))
+                   "A serviced ticket is not held for the caller")
+               (is (readiness-equal layer '(:established :needs-read))
+                   "After a serviced ticket the layer wants ciphertext"))
+             (let ((layer (adopted))
+                   (peer (handover-cipher 1)))
+               (is (null (feed-records
+                          layer (list (sealed-record peer boomer::+content-type-handshake+ head))))
+                   "The first part of a split ticket is taken without a fault")
+               (is (null (cached-ticket-fields host))
+                   "The first part alone caches nothing")
+               (is (not (boomer::record-layer-message-available-p layer))
+                   "The first part alone is not held for the caller")
+               (is (null (feed-records
+                          layer (list (sealed-record peer boomer::+content-type-handshake+ tail))))
+                   "The rest of a split ticket is taken without a fault")
+               (setf split (cached-ticket-fields host))
+               (is (eql 1 (boomer::record-layer-tickets-cached layer))
+                   "A split ticket is counted once"))
+             (is (and whole (equalp blocking whole))
+                 "A ticket in one record caches what the blocking stream caches")
+             (is (and split (equalp whole split))
+                 "A split ticket caches what the same ticket in one record caches")
+             (let ((layer (adopted))
+                   (peer (handover-cipher 1)))
+               (feed-records layer (list (sealed-record peer boomer::+content-type-handshake+ head)))
+               (is (null (cached-ticket-fields host))
+                   "A truncated ticket caches nothing")
+               (is (eql 0 (boomer::record-layer-tickets-cached layer))
+                   "A truncated ticket is not counted")
+               (is (readiness-equal layer '(:established :needs-read))
+                   "A truncated ticket leaves the layer waiting for the rest")))
+        (boomer::session-ticket-cache-clear host)))))
+
+(test adoption-carries-a-partial-handshake-message
+  "The part of a ticket the blocking stream read before the handover moves to the
+   layer with the connection, and the rest, arriving after the handover, caches
+   the whole ticket.  The stream keeps no partial message.  A handover that
+   fails partway leaves the partial message on the stream.
+
+   The control is a stream with nothing partial, handed only the rest of the
+   ticket, which caches nothing."
+  (let* ((host "post-handshake.test")
+         (message (ticket-message (boomer::octet-vector 6 6 6 6)))
+         (head (subseq message 0 9))
+         (tail (subseq message 9))
+         (expected nil))
+    (unwind-protect
+         (progn
+           (boomer::session-ticket-cache-clear host)
+           (boomer::tls-stream-process-new-session-ticket
+            (post-handshake-stream)
+            (boomer::handshake-message-body (boomer::parse-handshake-message message)))
+           (setf expected (cached-ticket-fields host))
+           (is (not (null expected))
+               "The blocking stream caches the ticket")
+           (boomer::session-ticket-cache-clear host)
+           (let* ((stream (post-handshake-stream :partial head))
+                  (layer (boomer::adopt-record-layer-from-tls-stream stream))
+                  (peer (handover-cipher 1)))
+             (is (null (boomer::tls-stream-handshake-message-buffer stream))
+                 "The stream keeps no partial message after the handover")
+             (is (null (feed-records
+                        layer (list (sealed-record peer boomer::+content-type-handshake+ tail))))
+                 "The rest of the ticket is taken without a fault")
+             (is (equalp expected (cached-ticket-fields host))
+                 "The carried part and the rest cache the whole ticket")
+             (is (eql 1 (boomer::record-layer-tickets-cached layer))
+                 "The completed ticket is counted"))
+           (let ((stream (post-handshake-stream :partial head)))
+             (setf (boomer::record-layer-read-cipher (boomer::tls-stream-record-layer stream)) nil)
+             (signals error (boomer::adopt-record-layer-from-tls-stream stream))
+             (is (equalp head (boomer::tls-stream-handshake-message-buffer stream))
+                 "A failed handover leaves the partial message on the stream")
+             (is (not (boomer::tls-stream-spent-p stream))
+                 "A failed handover leaves the stream unspent"))
+           (boomer::session-ticket-cache-clear host)
+           (let* ((layer (boomer::adopt-record-layer-from-tls-stream (post-handshake-stream)))
+                  (peer (handover-cipher 1)))
+             (feed-records layer (list (sealed-record peer boomer::+content-type-handshake+ tail)))
+             (is (null (cached-ticket-fields host))
+                 "The rest of a ticket with no carried part caches nothing")
+             (is (eql 0 (boomer::record-layer-tickets-cached layer))
+                 "The rest of a ticket with no carried part is not counted")))
+      (boomer::session-ticket-cache-clear host))))
+
+(test post-handshake-messages-the-layer-does-not-service-fail-it
+  "On a layer with a SIDE, a handshake message the layer does not service fails it
+   with the condition the frozen table answers, and nothing is held for
+   RECORD-LAYER-TAKE-MESSAGE.  The cases, each with its condition and alert:
+     a KeyUpdate, TLS-POST-HANDSHAKE-UNSERVICED, internal_error;
+     a CertificateRequest at a client, TLS-HANDSHAKE-ERROR, unexpected_message;
+     a NewSessionTicket at a server, TLS-HANDSHAKE-ERROR, unexpected_message;
+     a message over *MAX-HANDSHAKE-MESSAGE-SIZE*, TLS-HANDSHAKE-ERROR,
+     unexpected_message;
+     a malformed NewSessionTicket, TLS-DECODE-ERROR, decode_error;
+     an empty handshake record, TLS-DECODE-ERROR, decode_error.
+
+   The control is a well-formed NewSessionTicket at a client, which the layer
+   services and stays established."
+  (let ((host "post-handshake.test"))
+    (unwind-protect
+         (flet ((fed (side message)
+                  (let ((layer (boomer::adopt-record-layer-from-tls-stream
+                                (post-handshake-stream :side side)))
+                        (peer (handover-cipher 1)))
+                    (values (feed-records
+                             layer (list (sealed-record peer boomer::+content-type-handshake+
+                                                        message)))
+                            layer))))
+           (dolist (case `(("A KeyUpdate" :client
+                            ,(boomer::wrap-handshake-message
+                              boomer::+handshake-key-update+ (boomer::octet-vector 0))
+                            boomer::tls-post-handshake-unserviced 80)
+                           ("A CertificateRequest at a client" :client
+                            ,(boomer::wrap-handshake-message
+                              boomer::+handshake-certificate-request+ (boomer::octet-vector 0 0 0))
+                            boomer::tls-handshake-error 10)
+                           ("A NewSessionTicket at a server" :server
+                            ,(ticket-message (boomer::octet-vector 5))
+                            boomer::tls-handshake-error 10)
+                           ("An oversize message" :client
+                            ,(boomer::octet-vector 4 1 0 0 0 0 0 0)
+                            boomer::tls-handshake-error 10)
+                           ("A malformed NewSessionTicket" :client
+                            ,(boomer::octet-vector 4 0 0 3 7 8 9)
+                            boomer::tls-decode-error 50)
+                           ("An empty handshake record" :client
+                            ,(boomer::octet-vector)
+                            boomer::tls-decode-error 50)))
+             (destructuring-bind (name side message condition-type description) case
+               (multiple-value-bind (condition layer) (fed side message)
+                 (is (and condition (eq condition-type (class-name (class-of condition))))
+                     "~A signals ~S, got ~S" name condition-type condition)
+                 (when condition
+                   (is (equal (list :alert boomer:+alert-level-fatal+ description)
+                              (multiple-value-list (boomer::classify-record-fault condition)))
+                       "~A is answered with fatal alert ~D" name description))
+                 (is (readiness-equal layer '(:failed))
+                     "~A fails the layer" name)
+                 (is (not (boomer::record-layer-message-available-p layer))
+                     "~A is not held for the caller" name))))
+           (boomer::session-ticket-cache-clear host)
+           (multiple-value-bind (condition layer)
+               (fed :client (ticket-message (boomer::octet-vector 5)))
+             (is (null condition)
+                 "A well-formed NewSessionTicket at a client signals nothing")
+             (is (readiness-equal layer '(:established :needs-read))
+                 "A well-formed NewSessionTicket at a client leaves the layer established")
+             (is (not (null (cached-ticket-fields host)))
+                 "A well-formed NewSessionTicket at a client is cached")))
+      (boomer::session-ticket-cache-clear host))))
 
 (defun run-record-tests ()
   "Run all record layer tests."

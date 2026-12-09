@@ -287,8 +287,7 @@
   ;; Flood caps on the fed path, and the counts they bound.  A cap is how many
   ;; units are served with no non-empty application data between them; the
   ;; next one is refused.  A non-empty application-data record restarts both
-  ;; counts.  MAX-KEY-UPDATES is stored and not yet enforced: nothing services
-  ;; KeyUpdate yet.
+  ;; counts.  MAX-KEY-UPDATES bounds KEY-UPDATE-COUNT below in the same way.
   (max-empty-records +max-empty-records+ :type (and fixnum unsigned-byte))
   (max-consecutive-alerts +max-warning-alerts+ :type (and fixnum unsigned-byte))
   (max-key-updates +max-key-updates+ :type (and fixnum unsigned-byte))
@@ -313,7 +312,16 @@
   (ticket-count 0 :type fixnum)
   ;; Handshake octets received and not yet a whole message.  Adoption moves in
   ;; the part the blocking stream had reassembled.
-  (in-handshake nil :type (or null (vector octet))))
+  (in-handshake nil :type (or null (vector octet)))
+  ;; KeyUpdate state.  KEY-UPDATE-COUNT counts KeyUpdate messages received with
+  ;; no non-empty application data between them.  OUT-KEY-UPDATES holds the
+  ;; plaintext of each KeyUpdate this layer staged and has not framed, in
+  ;; staging order.  OUT-RECORD-KEY-UPDATE is true while the outstanding record
+  ;; is one of those: acknowledging its last octet advances the write traffic
+  ;; secret and installs the write keys derived from it.
+  (key-update-count 0 :type fixnum)
+  (out-key-updates nil :type list)
+  (out-record-key-update nil :type boolean))
 
 (declaim (inline record-layer-in-content-type
                  record-layer-in-version
@@ -354,12 +362,12 @@
    the protocol ceilings, which is what the layer has always accepted; a caller
    that wants a smaller memory footprint per connection can set them lower.
 
-   MAX-EMPTY-RECORDS and MAX-CONSECUTIVE-ALERTS are the flood caps the fed path
-   enforces.  Each is how many records of its kind are served with no non-empty
-   application data between them before the next is refused with
-   TLS-RECORD-FLOOD: empty application-data records for the first, alert records
-   for the second.  MAX-KEY-UPDATES is stored and not yet enforced.  The three
-   default to +MAX-EMPTY-RECORDS+, +MAX-WARNING-ALERTS+, and +MAX-KEY-UPDATES+."
+   MAX-EMPTY-RECORDS, MAX-CONSECUTIVE-ALERTS, and MAX-KEY-UPDATES are the flood
+   caps the fed path enforces.  Each is how many units of its kind are served
+   with no non-empty application data between them before the next is refused
+   with TLS-RECORD-FLOOD.  The units are empty application-data records, alert
+   records, and KeyUpdate messages.  The three default to +MAX-EMPTY-RECORDS+,
+   +MAX-WARNING-ALERTS+, and +MAX-KEY-UPDATES+."
   (%make-record-layer :stream stream
                       :max-send-fragment max-send-fragment
                       :request-context request-context
@@ -536,12 +544,54 @@
           taken))))
 
 (defun record-layer-install-keys (layer direction key iv cipher-suite)
-  "Install encryption keys for the specified direction (:read or :write)."
+  "Install a cipher built from KEY and IV for DIRECTION, :READ or :WRITE, with
+   its sequence number at zero.
+
+   Signals TLS-CRYPTO-ERROR, and installs nothing, when KEY equals the key of
+   the cipher DIRECTION already holds.  A key changes only with its traffic
+   secret, and a cipher rebuilt from the key in use restarts the sequence
+   number, which on the write side reuses nonces."
+  (let ((current (ecase direction
+                   (:read (record-layer-read-cipher layer))
+                   (:write (record-layer-write-cipher layer)))))
+    (when (and current (equalp key (aead-cipher-key current)))
+      (error 'tls-crypto-error
+             :operation "key install"
+             :message (format nil "the ~(~A~) key is already in use"
+                              direction))))
   (let ((cipher (make-aead cipher-suite key iv)))
     (ecase direction
       (:read (setf (record-layer-read-cipher layer) cipher))
       (:write (setf (record-layer-write-cipher layer) cipher)))
     (setf (record-layer-cipher-suite layer) cipher-suite)))
+
+(defun record-layer-advance-traffic-key (layer direction)
+  "Advance LAYER's traffic secret for DIRECTION, :READ or :WRITE, one KeyUpdate
+   generation (RFC 8446 Section 7.2), and install the keys derived from the new
+   secret.  Returns NIL.
+
+   On the fed path this is the only route to a new cipher, and the keys come
+   from the advanced secret alone.  The secret in use is
+   overwritten with zeros once replaced.  Signals TLS-CRYPTO-ERROR, changing
+   nothing, when DIRECTION holds no traffic secret or when
+   RECORD-LAYER-INSTALL-KEYS refuses the derived key."
+  (declare (type record-layer layer))
+  (let ((suite (record-layer-cipher-suite layer))
+        (secret (ecase direction
+                  (:read (record-layer-read-traffic-secret layer))
+                  (:write (record-layer-write-traffic-secret layer)))))
+    (unless secret
+      (error 'tls-crypto-error
+             :operation "key update"
+             :message (format nil "no ~(~A~) traffic secret to advance" direction)))
+    (let ((next (key-schedule-update-traffic-secret secret suite)))
+      (multiple-value-bind (key iv) (derive-traffic-keys next suite)
+        (record-layer-install-keys layer direction key iv suite))
+      (ecase direction
+        (:read (setf (record-layer-read-traffic-secret layer) next))
+        (:write (setf (record-layer-write-traffic-secret layer) next)))
+      (fill secret 0)
+      nil)))
 
 (defun record-layer-read (layer)
   "Read and potentially decrypt a record from the record layer.
@@ -713,11 +763,12 @@
 (defun record-layer-output-pending-p (layer)
   "True while LAYER owes the transport octets: a framed record not yet fully
    acknowledged, plaintext of the caller's submission not yet framed, or an
-   alert or record the layer staged for itself.  Frames nothing and spends no
-   sequence number."
+   alert, KeyUpdate, or record the layer staged for itself.  Frames nothing
+   and spends no sequence number."
   (declare (type record-layer layer))
   (or (record-layer-submission-pending-p layer)
       (and (record-layer-out-fatal layer) t)
+      (and (record-layer-out-key-updates layer) t)
       (and (record-layer-out-queue layer) t)))
 
 (defun record-layer-output-remaining (layer)
@@ -734,6 +785,8 @@
            0))
      (- (record-layer-out-end layer) (record-layer-out-start layer))
      (length (or (record-layer-out-fatal layer) #()))
+     (loop for plaintext in (record-layer-out-key-updates layer)
+           sum (length plaintext))
      (loop for (nil . plaintext) in (record-layer-out-queue layer)
            sum (length plaintext))))
 
@@ -837,7 +890,10 @@
 
    A fatal alert is the next record framed once the record now outstanding has
    fully drained.  Staging it discards the unframed remainder of the caller's
-   submission and empties the layer's queue.  It also fails the layer, which
+   submission and empties the layer's queue, unframed KeyUpdates included.  A
+   KeyUpdate already framed still installs its write keys on its final
+   acknowledgement, so the alert follows it under those keys.  It also fails
+   the layer, which
    ends the inbound direction.  The outstanding record is left exactly as it was
    handed out: its octets are owed to the peer, and producing them spent a
    sequence number.
@@ -877,6 +933,7 @@
                  (record-layer-out-start layer) 0
                  (record-layer-out-end layer) 0
                  (record-layer-out-queue layer) nil
+                 (record-layer-out-key-updates layer) nil
                  (record-layer-out-fatal layer) alert
                  (record-layer-fatal-staged-p layer) t)
            (record-layer-fail layer)
@@ -890,6 +947,59 @@
          (when (= description +alert-close-notify+)
            (setf (record-layer-close-staged-p layer) t))
          0)))))
+
+(defun record-layer-stage-key-update (layer request-update)
+  "Stage a KeyUpdate whose request_update field is REQUEST-UPDATE in LAYER's own
+   staging, behind any KeyUpdate already staged.  Returns NIL.
+
+   A staged KeyUpdate is the next record framed once the outstanding record has
+   drained, unless a fatal alert is staged, which drops it.  Acknowledging its
+   last octet advances the write keys.  Signals TLS-RECORD-LAYER-ENDED, with
+   operation :KEY-UPDATE, once the layer has failed or close_notify has been
+   staged."
+  (declare (type record-layer layer)
+           (type (unsigned-byte 8) request-update))
+  (cond ((record-layer-failed-p layer)
+         (error 'tls-record-layer-ended
+                :content-type +content-type-handshake+ :operation :key-update
+                :cause :failed))
+        ((record-layer-close-staged-p layer)
+         (error 'tls-record-layer-ended
+                :content-type +content-type-handshake+ :operation :key-update
+                :cause :close-notify)))
+  (setf (record-layer-out-key-updates layer)
+        (nconc (record-layer-out-key-updates layer)
+               (list (wrap-handshake-message +handshake-key-update+
+                                             (octet-vector request-update)))))
+  nil)
+
+(defun record-layer-request-key-update (layer &key (request-peer-update t))
+  "Stage a KeyUpdate from LAYER, so that later records go out under new write
+   keys.  Returns NIL.
+
+   The KeyUpdate is framed at the next record boundary, ahead of any unframed
+   part of the caller's submission, and goes out under the current write keys.
+   Once the transport has acknowledged its last octet, the write traffic secret
+   advances one generation and every later record is encrypted under keys
+   derived from it.  With REQUEST-PEER-UPDATE, the default, the KeyUpdate
+   carries update_requested and the peer answers with a KeyUpdate of its own,
+   which the feed services.  A KeyUpdate staged and not yet framed also answers
+   a peer's update_requested, so no second one is staged for it.
+
+   Never signals TLS-OUTPUT-IN-FLIGHT.  Signals TLS-RECORD-LAYER-ENDED, with
+   operation :KEY-UPDATE, once the layer has failed or close_notify has been
+   staged.  Signals TLS-RECORD-LAYER-MISUSE for a layer holding no write traffic
+   secret, or, with REQUEST-PEER-UPDATE, no read traffic secret."
+  (declare (type record-layer layer))
+  (unless (and (record-layer-write-traffic-secret layer)
+               (or (not request-peer-update)
+                   (record-layer-read-traffic-secret layer)))
+    (error 'tls-record-layer-misuse
+           :format-control "record-layer-request-key-update: the layer holds no ~:[write~;read~] traffic secret; check that the layer came from ADOPT-RECORD-LAYER-FROM-TLS-STREAM on a finished handshake."
+           :format-arguments (list (and (record-layer-write-traffic-secret layer) t))))
+  ;; update_requested is 1 and update_not_requested is 0.  The named constants
+  ;; are defined with the handshake messages, which load after this file.
+  (record-layer-stage-key-update layer (if request-peer-update 1 0)))
 
 (defun record-layer-frame-record (layer content-type source from to)
   "Frame SOURCE[from,to) as one whole wire record of CONTENT-TYPE, header and
@@ -928,10 +1038,15 @@
 
    The record is cut from the first of these that holds anything:
      1. a staged fatal alert;
-     2. the caller's submission, one fragment of it;
-     3. the layer's own queue, one record, in staging order.
-   Staging a fatal alert empties the queue and discards the unframed part of the
-   submission, so nothing follows it.
+     2. a KeyUpdate the layer staged, in staging order;
+     3. the caller's submission, one fragment of it;
+     4. the layer's own queue, one record, in staging order.
+   Staging a fatal alert empties the queue, drops unframed KeyUpdates, and
+   discards the unframed part of the submission, so nothing follows it.  A
+   KeyUpdate precedes the submission because RFC 8446 Section 4.6.3 requires
+   the response to an update_requested before the next application data
+   record.  A framed KeyUpdate is marked so that RECORD-LAYER-ACK-OUTPUT
+   installs the next write keys on its final acknowledgement.
 
    This is the one place on this path where the write cipher's sequence number
    advances, and it advances once per record.  Everything downstream works from
@@ -947,6 +1062,13 @@
         (prog1 (record-layer-frame-record layer +content-type-alert+
                                           fatal 0 (length fatal))
           (setf (record-layer-out-fatal layer) nil)))))
+  (let ((key-update (first (record-layer-out-key-updates layer))))
+    (when key-update
+      (return-from record-layer-frame-next-record
+        (prog1 (record-layer-frame-record layer +content-type-handshake+
+                                          key-update 0 (length key-update))
+          (pop (record-layer-out-key-updates layer))
+          (setf (record-layer-out-record-key-update layer) t)))))
   (let ((source (record-layer-out-source layer))
         (from (record-layer-out-start layer))
         (to (record-layer-out-end layer)))
@@ -1013,7 +1135,10 @@
    The cursor advances by COUNT, and once the last octet of a record is
    acknowledged the record is released so the next fragment can be framed.
    Until then RECORD-LAYER-PENDING-OUTPUT keeps offering the rest of the same
-   ciphertext, continuing from exactly where this left off.
+   ciphertext, continuing from exactly where this left off.  Acknowledging the
+   last octet of a KeyUpdate the layer sent advances the write traffic secret
+   and installs the write keys derived from it, so every later record, a fatal
+   alert included, goes out under them.
 
    Signals TLS-OUTPUT-ACK-OVERRUN for a count larger than what was outstanding,
    including any count at all when nothing was.  This cursor is the only thing
@@ -1046,6 +1171,12 @@
             ((= now size)
              (setf (record-layer-out-record layer) nil
                    (record-layer-out-record-sent layer) 0)
+             ;; The last octet of a KeyUpdate this layer sent.  The KeyUpdate
+             ;; record went out under the old write keys; every record framed
+             ;; after it goes out under the new ones.
+             (when (record-layer-out-record-key-update layer)
+               (setf (record-layer-out-record-key-update layer) nil)
+               (record-layer-advance-traffic-key layer :write))
              0)
             (t
              (setf (record-layer-out-record-sent layer) now)
@@ -1207,6 +1338,57 @@
 ;;; the two application traffic secrets, and none of it has an external name.
 ;;; A serviced message is never held for RECORD-LAYER-TAKE-MESSAGE.
 
+(defun record-layer-service-key-update (layer message)
+  "Act on MESSAGE, one whole KeyUpdate with its header, received by LAYER after
+   the handshake (RFC 8446 Section 4.6.3).  Returns NIL.
+
+   Advances the read traffic secret one generation and installs the read keys
+   derived from it, so the next record is read under the peer's new keys.  For
+   update_requested, stages a KeyUpdate with update_not_requested, unless one
+   this layer staged is still unframed, which answers the request, or
+   close_notify has been staged, after which no application data follows.
+
+   The checks run before any key changes, in this order:
+     a body other than one octet signals TLS-DECODE-ERROR;
+     a layer holding no read traffic secret signals
+     TLS-POST-HANDSHAKE-UNSERVICED;
+     a KeyUpdate past MAX-KEY-UPDATES with no non-empty application data since
+     the count restarted signals TLS-RECORD-FLOOD of kind :KEY-UPDATES;
+     a request_update other than 0 or 1 signals TLS-KEY-UPDATE-REQUEST-INVALID;
+     further octets after the KeyUpdate in its record signal
+     TLS-HANDSHAKE-ERROR, because a key change must fall on a record boundary
+     (RFC 8446 Section 5.1)."
+  (declare (type record-layer layer))
+  (unless (= (length message) 5)
+    (error 'tls-decode-error
+           :message ":DECODE_ERROR: KeyUpdate message wrong length"))
+  (unless (record-layer-read-traffic-secret layer)
+    (error 'tls-post-handshake-unserviced
+           :content-type +content-type-handshake+
+           :message-type +handshake-key-update+))
+  (when (> (incf (record-layer-key-update-count layer))
+           (record-layer-max-key-updates layer))
+    (error 'tls-record-flood
+           :content-type +content-type-handshake+
+           :kind :key-updates
+           :limit (record-layer-max-key-updates layer)))
+  ;; update_not_requested is 0 and update_requested is 1.  The named constants
+  ;; are defined with the handshake messages, which load after this file.
+  (let ((request (aref message 4)))
+    (unless (<= request 1)
+      (error 'tls-key-update-request-invalid
+             :content-type +content-type-handshake+
+             :request-update request))
+    (when (plusp (length (or (record-layer-in-handshake layer) #())))
+      (error 'tls-handshake-error
+             :message ":UNEXPECTED_MESSAGE: KeyUpdate is not the last message in its record"))
+    (record-layer-advance-traffic-key layer :read)
+    (when (and (= request 1)
+               (not (record-layer-close-staged-p layer))
+               (null (record-layer-out-key-updates layer)))
+      (record-layer-stage-key-update layer 0))
+    nil))
+
 (defun record-layer-service-handshake-message (layer message)
   "Act on MESSAGE, one whole handshake message with its header, received by
    LAYER after the handshake.
@@ -1216,9 +1398,9 @@
    ticket cache lock; RECORD-LAYER-TICKETS-CACHED counts it.  Nothing is cached
    without a resumption secret and a hostname, as on the blocking stream.
 
-   Signals TLS-POST-HANDSHAKE-UNSERVICED for a KeyUpdate.  Signals
-   TLS-HANDSHAKE-ERROR for a NewSessionTicket at a server and for any other
-   type.  A client never sends a NewSessionTicket.  A CertificateRequest is
+   A KeyUpdate, at either side, goes to RECORD-LAYER-SERVICE-KEY-UPDATE, whose
+   conditions pass through.  Signals TLS-HANDSHAKE-ERROR for a NewSessionTicket
+   at a server and for any other type.  A client never sends a NewSessionTicket.  A CertificateRequest is
    legal after the handshake only when the client offered post_handshake_auth,
    and this library's client never offers it.  Parsing a
    NewSessionTicket signals TLS-DECODE-ERROR or TLS-HANDSHAKE-ERROR for a
@@ -1237,9 +1419,7 @@
                                            (record-layer-ticket-verified-hostname layer))
                (incf (record-layer-ticket-count layer)))))
           ((= type +handshake-key-update+)
-           (error 'tls-post-handshake-unserviced
-                  :content-type +content-type-handshake+
-                  :message-type type))
+           (record-layer-service-key-update layer message))
           (t
            (error 'tls-handshake-error
                   :message (format nil ":UNEXPECTED_MESSAGE: ~A received by a ~(~A~) after the handshake"
@@ -1293,7 +1473,7 @@
    the caller and so cannot be counted by it.  Signals TLS-RECORD-FLOOD for the
    empty application-data record or the alert record one past its cap; the
    refused record is not held.  A non-empty application-data record restarts
-   both counts."
+   all three counts: empty records, alert records, and KeyUpdate messages."
   (declare (type record-layer layer)
            (type fixnum content-type)
            (type octet-vector plaintext))
@@ -1305,6 +1485,7 @@
          (cond ((plusp (length plaintext))
                 (setf (record-layer-empty-record-count layer) 0
                       (record-layer-alert-count layer) 0
+                      (record-layer-key-update-count layer) 0
                       (record-layer-in-plaintext layer) plaintext
                       (record-layer-in-plaintext-start layer) 0))
                ((> (incf (record-layer-empty-record-count layer))
@@ -1428,9 +1609,10 @@
    layer has failed, octets offered signal TLS-RECORD-LAYER-ENDED, and an empty
    hand-over takes nothing.
 
-   The flood caps are faults of this kind.  An empty application-data record or
-   an alert record over its cap signals TLS-RECORD-FLOOD.  Each cap counts
-   records of its kind with no non-empty application data between them.
+   The flood caps are faults of this kind.  An empty application-data record,
+   an alert record, or a KeyUpdate message over its cap signals
+   TLS-RECORD-FLOOD.  Each cap counts units of its kind with no non-empty
+   application data between them.
    For any condition signalled here, CLASSIFY-RECORD-FAULT returns one of three
    answers: :ALERT with the alert owed, :DRIVER-FAULT with no alert, or
    :UNCLASSIFIED with a fatal internal_error."
@@ -1502,8 +1684,9 @@
 
    A layer with a SIDE services handshake records itself and never holds one
    here: a NewSessionTicket at a client is cached, and
-   RECORD-LAYER-TICKETS-CACHED counts it; any other handshake message fails the
-   layer.  A layer whose SIDE is NIL holds each handshake record here whole.
+   RECORD-LAYER-TICKETS-CACHED counts it; a KeyUpdate rekeys the read side and,
+   when it asks, stages a KeyUpdate in reply; any other handshake message fails
+   the layer.  A layer whose SIDE is NIL holds each handshake record here whole.
    ADOPT-RECORD-LAYER-FROM-TLS-STREAM gives a SIDE to the layer it returns for a
    client or server stream.
 
@@ -1590,6 +1773,7 @@
     (tls-crypto-error :alert #.+alert-level-fatal+ #.+alert-internal-error+)
     (tls-record-flood :alert #.+alert-level-fatal+ #.+alert-unexpected-message+)
     (tls-post-handshake-unserviced :alert #.+alert-level-fatal+ #.+alert-internal-error+)
+    (tls-key-update-request-invalid :alert #.+alert-level-fatal+ #.+alert-illegal-parameter+)
     (tls-output-in-flight :driver-fault nil nil)
     (tls-output-ack-overrun :driver-fault nil nil)
     (tls-record-layer-ended :driver-fault nil nil)

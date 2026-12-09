@@ -1025,6 +1025,8 @@
                     ;; How many NewSessionTickets the layer has cached, which
                     ;; is how a driver learns one arrived.
                     "RECORD-LAYER-TICKETS-CACHED"
+                    ;; A KeyUpdate the driver initiates.
+                    "RECORD-LAYER-REQUEST-KEY-UPDATE"
                     ;; Whether the stream that was handed over still owns
                     ;; anything.
                     "TLS-STREAM-SPENT-P"
@@ -1087,7 +1089,18 @@
                     "RECORD-LAYER-TICKET-HOSTNAME"
                     "RECORD-LAYER-TICKET-VERIFIED-HOSTNAME"
                     "RECORD-LAYER-TICKET-COUNT"
-                    "RECORD-LAYER-IN-HANDSHAKE"))
+                    "RECORD-LAYER-IN-HANDSHAKE"
+                    ;; KeyUpdate state and the routes that change keys:
+                    ;;   the received KeyUpdate count;
+                    ;;   the staged, unframed KeyUpdates;
+                    ;;   the pending write-key install;
+                    ;;   the secret advance, the staging, and the servicing.
+                    "RECORD-LAYER-KEY-UPDATE-COUNT"
+                    "RECORD-LAYER-OUT-KEY-UPDATES"
+                    "RECORD-LAYER-OUT-RECORD-KEY-UPDATE"
+                    "RECORD-LAYER-ADVANCE-TRAFFIC-KEY"
+                    "RECORD-LAYER-STAGE-KEY-UPDATE"
+                    "RECORD-LAYER-SERVICE-KEY-UPDATE"))
         (not-public '())
         (leaked '())
         (absent '()))
@@ -1875,8 +1888,18 @@
      boomer::tls-decode-error :alert 2 50)
     ("parse-new-session-ticket, parse-extensions, process-new-session-ticket: NewSessionTicket content refused"
      boomer::tls-handshake-error :alert 2 10)
-    ("record-layer-service-handshake-message: KeyUpdate, which the layer does not service"
+    ("record-layer-service-key-update: KeyUpdate on a layer holding no read traffic secret"
      boomer::tls-post-handshake-unserviced :alert 2 80)
+    ("record-layer-service-key-update: KeyUpdate body other than one octet"
+     boomer::tls-decode-error :alert 2 50)
+    ("record-layer-service-key-update: consecutive KeyUpdates over the cap"
+     boomer::tls-record-flood :alert 2 10)
+    ("record-layer-service-key-update: request_update neither 0 nor 1"
+     boomer::tls-key-update-request-invalid :alert 2 47)
+    ("record-layer-service-key-update: octets after the KeyUpdate in its record"
+     boomer::tls-handshake-error :alert 2 10)
+    ("record-layer-install-keys, record-layer-advance-traffic-key: key already in use, or no traffic secret"
+     boomer::tls-crypto-error :alert 2 80)
     ;; The driver's own misuse: no alert is owed and the layer is unchanged.
     ("record-layer-submit-plaintext: second submission while one drains"
      boomer::tls-output-in-flight :driver-fault nil nil)
@@ -1900,6 +1923,10 @@
      boomer::tls-record-layer-argument-type-error :driver-fault nil nil)
     ("record-layer-submit-plaintext, -feed-ciphertext, -stage-alert: direction ended"
      boomer::tls-record-layer-ended :driver-fault nil nil)
+    ("record-layer-request-key-update, record-layer-stage-key-update: direction ended"
+     boomer::tls-record-layer-ended :driver-fault nil nil)
+    ("record-layer-request-key-update: layer holds no traffic secret"
+     boomer::tls-record-layer-misuse :driver-fault nil nil)
     ("record-layer-read: record asked for while plaintext is held"
      boomer::tls-plaintext-pending :driver-fault nil nil)
     ("check-tls-stream-unspent: a stream used after its handover"
@@ -2535,7 +2562,8 @@
   "On a layer with a SIDE, a handshake message the layer does not service fails it
    with the condition the frozen table answers, and nothing is held for
    RECORD-LAYER-TAKE-MESSAGE.  The cases, each with its condition and alert:
-     a KeyUpdate, TLS-POST-HANDSHAKE-UNSERVICED, internal_error;
+     a KeyUpdate with request_update 2, TLS-KEY-UPDATE-REQUEST-INVALID,
+     illegal_parameter;
      a CertificateRequest at a client, TLS-HANDSHAKE-ERROR, unexpected_message;
      a NewSessionTicket at a server, TLS-HANDSHAKE-ERROR, unexpected_message;
      a message over *MAX-HANDSHAKE-MESSAGE-SIZE*, TLS-HANDSHAKE-ERROR,
@@ -2555,10 +2583,10 @@
                              layer (list (sealed-record peer boomer::+content-type-handshake+
                                                         message)))
                             layer))))
-           (dolist (case `(("A KeyUpdate" :client
+           (dolist (case `(("A KeyUpdate with request_update 2" :client
                             ,(boomer::wrap-handshake-message
-                              boomer::+handshake-key-update+ (boomer::octet-vector 0))
-                            boomer::tls-post-handshake-unserviced 80)
+                              boomer::+handshake-key-update+ (boomer::octet-vector 2))
+                            boomer::tls-key-update-request-invalid 47)
                            ("A CertificateRequest at a client" :client
                             ,(boomer::wrap-handshake-message
                               boomer::+handshake-certificate-request+ (boomer::octet-vector 0 0 0))

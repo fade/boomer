@@ -595,7 +595,9 @@
    The layer services post-handshake messages itself, and none reaches
    RECORD-LAYER-TAKE-MESSAGE.  A NewSessionTicket at a client is cached by the
    route this stream uses, and RECORD-LAYER-TICKETS-CACHED counts it.  A
-   KeyUpdate, or any other handshake message, fails the layer.  A message split
+   KeyUpdate rekeys the read side and, when it asks, stages a KeyUpdate in
+   reply; RECORD-LAYER-REQUEST-KEY-UPDATE starts one from this side.  Any other
+   handshake message fails the layer.  A message split
    across records is reassembled, including one this stream had only part of
    when the handover happened: that part moves to the layer, and STREAM keeps
    none of it.  The two application traffic secrets and the resumption secret
@@ -614,11 +616,10 @@
      :MAX-OUT-PLAINTEXT   is what the layer has always accepted; a caller
      :MAX-OUT-CIPHERTEXT  holding many connections at once can set them lower to
                           spend less memory per connection.
-     :MAX-EMPTY-RECORDS, :MAX-CONSECUTIVE-ALERTS
+     :MAX-EMPTY-RECORDS, :MAX-CONSECUTIVE-ALERTS, :MAX-KEY-UPDATES
                           the flood caps the fed path enforces.  They default
                           to the limits the blocking stream enforces; see
                           MAKE-RECORD-LAYER.
-     :MAX-KEY-UPDATES     stored and not yet enforced.
 
    Everything else the layer needs is taken from STREAM, and one rule covers all
    of it: what the stream supplies cannot also be passed here.  These keys are

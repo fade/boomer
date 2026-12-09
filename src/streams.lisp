@@ -511,6 +511,41 @@
         (values buffer position)
         (values nil 0))))
 
+(defun tls-stream-post-handshake-inputs (stream)
+  "The adoption arguments STREAM supplies for post-handshake message service, as
+   a property list.
+
+   :SIDE is :CLIENT or :SERVER, from the handshake object, else from the class
+   of STREAM.  :READ-TRAFFIC-SECRET and :WRITE-TRAFFIC-SECRET are the peer's
+   and this side's application traffic secrets, the key schedule's own vectors;
+   ADOPT-RECORD-LAYER copies them.  On a client, :RESUMPTION-SECRET,
+   :TICKET-HOSTNAME, and :TICKET-VERIFIED-HOSTNAME are what
+   TLS-STREAM-PROCESS-NEW-SESSION-TICKET passes to PROCESS-NEW-SESSION-TICKET.
+   A stream with no handshake object supplies :SIDE alone.  Reads STREAM and
+   changes nothing."
+  (let* ((handshake (and (slot-boundp stream 'handshake)
+                         (tls-stream-handshake stream)))
+         (side (typecase handshake
+                 (client-handshake :client)
+                 (server-handshake :server)
+                 (t (typecase stream
+                      (tls-client-stream :client)
+                      (tls-server-stream :server)))))
+         (schedule (typecase handshake
+                     (client-handshake (client-handshake-key-schedule handshake))
+                     (server-handshake (server-handshake-key-schedule handshake)))))
+    (append (list :side side)
+            (when (and schedule side)
+              (let ((client (key-schedule-client-application-traffic-secret schedule))
+                    (server (key-schedule-server-application-traffic-secret schedule)))
+                (if (eq side :client)
+                    (list :read-traffic-secret server :write-traffic-secret client)
+                    (list :read-traffic-secret client :write-traffic-secret server))))
+            (when (client-handshake-p handshake)
+              (list :resumption-secret (client-handshake-resumption-master-secret handshake)
+                    :ticket-hostname (client-handshake-hostname handshake)
+                    :ticket-verified-hostname (client-handshake-verified-hostname handshake))))))
+
 (defun adopt-record-layer-from-tls-stream (stream &rest keys)
   "Build a record layer for the data phase from the finished blocking STREAM.
 
@@ -557,14 +592,15 @@
    the alert owed, :DRIVER-FAULT with no alert, or :UNCLASSIFIED with a fatal
    internal_error.
 
-   A known limitation, reasoned from the code and not yet reproduced against a
-   peer: a post-handshake message that arrived alongside the last message of the
-   handshake, or that was still being reassembled when the handover happened, is
-   not carried across and is lost.  A NewSessionTicket arriving that way is
-   legal and routine, and losing one presents later as resumption quietly not
-   working rather than as anything to do with the handover.  A caller for which
-   resumption matters should read a connection that produced no ticket as
-   unremarkable rather than as evidence about the peer.
+   The layer services post-handshake messages itself, and none reaches
+   RECORD-LAYER-TAKE-MESSAGE.  A NewSessionTicket at a client is cached by the
+   route this stream uses, and RECORD-LAYER-TICKETS-CACHED counts it.  A
+   KeyUpdate, or any other handshake message, fails the layer.  A message split
+   across records is reassembled, including one this stream had only part of
+   when the handover happened: that part moves to the layer, and STREAM keeps
+   none of it.  The two application traffic secrets and the resumption secret
+   cross as copies the layer owns; the layer holds no reference to STREAM's key
+   schedule.
 
    KEYS set the new layer's own budgets and its cancellation context.  The
    accepted ones are:
@@ -585,22 +621,32 @@
      :MAX-KEY-UPDATES     stored and not yet enforced.
 
    Everything else the layer needs is taken from STREAM, and one rule covers all
-   of it: what the stream supplies cannot also be passed here.  :READ-CIPHER,
-   :WRITE-CIPHER, :CIPHER-SUITE, :IN-PLAINTEXT and :IN-PLAINTEXT-START are
-   therefore refused outright.  Each is refused rather than quietly dropped,
+   of it: what the stream supplies cannot also be passed here.  These keys are
+   therefore refused outright:
+     :READ-CIPHER, :WRITE-CIPHER, :CIPHER-SUITE;
+     :IN-PLAINTEXT, :IN-PLAINTEXT-START, :IN-HANDSHAKE;
+     :SIDE, :READ-TRAFFIC-SECRET, :WRITE-TRAFFIC-SECRET;
+     :RESUMPTION-SECRET, :TICKET-HOSTNAME, :TICKET-VERIFIED-HOSTNAME.
+   Each is refused rather than quietly dropped,
    because a caller that believes it supplied a cipher and did not would be
    wrong about the one thing this handover exists to get right."
   (loop for key in keys by #'cddr
         when (member key '(:read-cipher :write-cipher :cipher-suite
-                           :in-plaintext :in-plaintext-start))
+                           :in-plaintext :in-plaintext-start
+                           :side :read-traffic-secret :write-traffic-secret
+                           :resumption-secret :ticket-hostname
+                           :ticket-verified-hostname :in-handshake))
           do (error "adopt-record-layer-from-tls-stream: ~S comes from STREAM and cannot be passed in."
                     key))
   (let ((layer (tls-stream-record-layer stream))
         (buffer (tls-stream-input-buffer stream))
         (position (tls-stream-input-position stream))
+        (partial (tls-stream-handshake-message-buffer stream))
+        (inputs (tls-stream-post-handshake-inputs stream))
         (adopted nil))
     (multiple-value-bind (plaintext plaintext-start)
         (tls-stream-detach-input-plaintext stream)
+      (setf (tls-stream-handshake-message-buffer stream) nil)
       (unwind-protect
            (setf adopted
                  (apply #'adopt-record-layer
@@ -610,14 +656,17 @@
                         :cipher-suite (record-layer-cipher-suite layer)
                         :in-plaintext plaintext
                         :in-plaintext-start plaintext-start
-                        keys))
+                        :in-handshake partial
+                        (append inputs keys)))
         (unless adopted
-          ;; No layer was built, so nothing took the plaintext and STREAM is
-          ;; still its only holder.  Put it back where the detach found it,
-          ;; rather than leaving a stream that a reader can still use but that
-          ;; has quietly lost octets the peer sent.
+          ;; No layer was built, so nothing took the plaintext or the partial
+          ;; handshake message and STREAM is still their only holder.  Put
+          ;; them back where the detach found them, rather than leaving a
+          ;; stream that a reader can still use but that has quietly lost
+          ;; octets the peer sent.
           (setf (tls-stream-input-buffer stream) buffer
-                (tls-stream-input-position stream) position))))
+                (tls-stream-input-position stream) position
+                (tls-stream-handshake-message-buffer stream) partial))))
     ;; Last, and only now that the layer exists.  Marking any earlier would spend
     ;; a stream that a failed handover leaves as the only owner of the connection.
     (mark-tls-stream-spent stream)

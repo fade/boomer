@@ -10,6 +10,10 @@
   "Run all boomer test suites (excluding network-dependent tests).
    Returns T if all tests pass, NIL otherwise."
   (format t "~&=== Running boomer Test Suite ===~%~%")
+  ;; Report the heap the suites run with, so each CI log records it.
+  #+sbcl (let ((bytes (sb-ext:dynamic-space-size)))
+           (format t "Dynamic space: ~D bytes (~D MiB)~%~%"
+                   bytes (floor bytes (* 1024 1024))))
   (let ((all-passed t))
     (loop for (label . suite) in '(("Crypto Tests" . crypto-tests)
                                    ("ML-DSA Tests" . ml-dsa-tests)
@@ -51,3 +55,10 @@
    Returns T if all tests pass, NIL otherwise."
   (format t "~&Running TLS 1.3 network tests...~%~%")
   (run! 'network-tests))
+
+;;; Collect every generation once the test system is loaded. A cold build
+;;; leaves compiler garbage tenured in older generations, which minor
+;;; collections do not reclaim, so the suites would otherwise start with it
+;;; occupying much of the dynamic space.
+(eval-when (:load-toplevel :execute)
+  #+sbcl (sb-ext:gc :full t))

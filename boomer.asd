@@ -145,6 +145,7 @@
                              (:file "boringssl-tests")
                              (:file "x509test-tests")
                              (:file "security-regression-tests")
+                             (:file "resumption-concurrency-tests")
                              (:file "resumption-interop-tests")
                              (:file "runner")))))
 

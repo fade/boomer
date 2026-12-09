@@ -327,6 +327,52 @@
    alert or a close onto the wire.  The count RECORD-LAYER-STAGE-ALERT returns
    for a fatal alert is the only account of the submitted octets it discarded."))
 
+(define-condition tls-record-flood (tls-record-error)
+  ((kind :initarg :kind
+         :initform nil
+         :reader tls-record-flood-kind)
+   (limit :initarg :limit
+          :initform nil
+          :reader tls-record-flood-limit))
+  (:report (lambda (condition stream)
+             (format stream
+                     "TLS record flood: more than ~D consecutive ~A with no ~
+                      non-empty application data between them."
+                     (tls-record-flood-limit condition)
+                     (case (tls-record-flood-kind condition)
+                       (:empty-records "empty application-data records")
+                       (:alerts "alert records")
+                       (t "records")))))
+  (:documentation "Fed input exceeded one of the record layer's flood caps.
+
+   KIND is :EMPTY-RECORDS for application-data records carrying no octets, or
+   :ALERTS for alert records of any level, each counted with no non-empty
+   application data between them.  LIMIT is the
+   cap that was exceeded: that many units were served and the next is refused.
+   A non-empty application-data record restarts both counts.  Signalled from
+   RECORD-LAYER-FEED-CIPHERTEXT, so the layer has failed by the time a handler
+   runs."))
+
+(define-condition tls-record-layer-misuse (simple-error)
+  ()
+  (:documentation "Signalled when the caller of a record engine verb passes arguments
+   the verb cannot act on:
+     a span outside its buffer;
+     octets after the end-of-file verb;
+     an alert level other than warning or fatal;
+     a fragment limit of zero.
+
+   The fault is the caller's, not the peer's, so it is not a TLS-ERROR.  No
+   alert is owed for it.  The layer is left as it was.  As a SIMPLE-ERROR, its
+   report is the message it was signalled with."))
+
+(define-condition tls-record-layer-argument-type-error (tls-record-layer-misuse type-error)
+  ()
+  (:documentation "A TLS-RECORD-LAYER-MISUSE in which an argument has the wrong type: an
+   acknowledgement count that is not a non-negative integer, or an alert
+   description that is not an octet.  It is also a TYPE-ERROR, carrying the
+   argument as its datum and the type it needed as its expected type."))
+
 ;;;; Stream Ownership Errors
 
 (define-condition tls-stream-spent (tls-error)

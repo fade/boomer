@@ -176,6 +176,13 @@
    #:tls-record-layer-ended
    #:tls-record-layer-ended-operation
    #:tls-record-layer-ended-cause
+   #:tls-record-flood
+   #:tls-record-flood-kind
+   #:tls-record-flood-limit
+   #:tls-record-layer-misuse
+
+   ;; Record engine: the answer a driver owes for a fault it caught
+   #:classify-record-fault
 
    ;; Record content types, as returned by RECORD-LAYER-TAKE-MESSAGE and
    ;; accepted by RECORD-LAYER-SUBMIT-PLAINTEXT

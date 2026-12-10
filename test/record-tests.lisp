@@ -1124,6 +1124,18 @@
          ~{~A~^, ~}"
         (nreverse leaked))))
 
+(test alert-error-readers-are-public
+  "The level and description readers of TLS-ALERT-ERROR are external in BOOMER,
+   as the condition class is, so a handler outside the package reads the alert
+   it caught without a double-colon reference.
+
+   The control is TLS-ALERT-ERROR itself, which is external."
+  (dolist (name '("TLS-ALERT-ERROR" "TLS-ALERT-ERROR-LEVEL" "TLS-ALERT-ERROR-DESCRIPTION"))
+    (multiple-value-bind (symbol status) (find-symbol name :boomer)
+      (is (and symbol (eq status :external))
+          "~A in BOOMER: status ~S, expected :EXTERNAL; check the export list in src/package.lisp"
+          name status))))
+
 (test handover-refuses-every-key-the-stream-supplies
   "One rule, applied the same way to every key: what the stream supplies cannot
    also be passed in.

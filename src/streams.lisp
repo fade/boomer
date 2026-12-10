@@ -76,7 +76,8 @@
    (key-update-count
     :initform 0
     :accessor tls-stream-key-update-count
-    :documentation "Count of KeyUpdate messages received. Used to prevent DoS.")
+    :documentation "Count of consecutive KeyUpdate messages received, checked against
+    +MAX-KEY-UPDATES+.  Reset by non-empty application data.")
    (empty-record-count
     :initform 0
     :accessor tls-stream-empty-record-count
@@ -339,6 +340,7 @@
                  ;; Reset counters on non-empty application data
                  (setf (tls-stream-warning-alert-count stream) 0)
                  (setf (tls-stream-empty-record-count stream) 0)
+                 (setf (tls-stream-key-update-count stream) 0)
                  (setf (tls-stream-input-buffer stream) data)
                  (setf (tls-stream-input-position stream) 0))))
           (#.+content-type-alert+

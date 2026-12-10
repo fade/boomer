@@ -606,3 +606,64 @@
       (is (typep fault 'boomer:tls-record-layer-misuse)
           "A KeyUpdate request on a layer holding no traffic secret is driver misuse: ~A"
           fault))))
+
+;;;; The key-update count on a blocking stream
+
+(defun blocking-key-update-outcome (rounds)
+  "Read with READ-BYTE from a finished blocking client stream whose transport
+   supplies ROUNDS.  Each element of ROUNDS is a count of KeyUpdates, request
+   0, that the server sends before one application-data record of one octet;
+   each KeyUpdate is sealed under the server keys of its generation.  Reads one
+   octet per round.  Returns (VALUES octets condition): the octets read before
+   the first condition, as a list, and that condition or NIL."
+  (let* ((stream (post-handshake-stream))
+         (peer (rekey-peer :client))
+         (records (loop for count in rounds
+                        for index from 0
+                        append (loop repeat count
+                                     collect (prog1 (peer-sends peer boomer:+content-type-handshake+
+                                                                (key-update-message 0))
+                                               (rekey-peer-advance peer :seal)))
+                        collect (peer-sends peer boomer:+content-type-application-data+
+                                            (boomer::octet-vector (mod index 256)))))
+         (in (flexi-streams:make-in-memory-input-stream (concatenated-octets records)))
+         (out (flexi-streams:make-in-memory-output-stream))
+         (octets '()))
+    (setf (boomer::record-layer-stream (boomer::tls-stream-record-layer stream))
+          (make-two-way-stream in out))
+    (handler-case (loop repeat (length rounds)
+                        do (push (read-byte stream) octets))
+      (error (condition)
+        (return-from blocking-key-update-outcome (values (nreverse octets) condition))))
+    (values (nreverse octets) nil)))
+
+(test blocking-client-accepts-key-updates-separated-by-data-past-the-cap
+  "On a finished blocking client stream, KeyUpdates separated by non-empty
+   application data are serviced however many arrive in total: forty rounds of
+   one KeyUpdate and one octet of data, and two rounds of thirty-two KeyUpdates
+   and one octet, are each read whole.  Non-empty application data restarts the
+   count of consecutive KeyUpdates, as on the fed path."
+  (dolist (rounds (list (make-list 40 :initial-element 1) (list 32 32)))
+    (multiple-value-bind (octets condition) (blocking-key-update-outcome rounds)
+      (is (and (null condition)
+               (equal (loop for index below (length rounds) collect index) octets))
+          "~D round~:P, KeyUpdates per round ~{~D~^, ~}: signalled ~S after ~D octet~:P; check that non-empty application data resets the stream's key-update count"
+          (length rounds) (remove-duplicates rounds) condition (length octets)))))
+
+(test blocking-client-refuses-a-thirty-third-consecutive-key-update
+  "On a finished blocking client stream, thirty-three KeyUpdates with no
+   application data between them signal TLS-ERROR :TOO_MANY_KEY_UPDATES:, and
+   no octet is read.
+
+   The control is thirty-two, which are serviced, and the octet after them is
+   read."
+  (multiple-value-bind (octets condition) (blocking-key-update-outcome (list 33))
+    (is (and (typep condition 'boomer:tls-error)
+             (equal ":TOO_MANY_KEY_UPDATES:" (boomer:tls-error-message condition))
+             (null octets))
+        "33 consecutive KeyUpdates: signalled ~S, read ~S, expected :TOO_MANY_KEY_UPDATES: and nothing read"
+        condition octets))
+  (multiple-value-bind (octets condition) (blocking-key-update-outcome (list 32))
+    (is (and (null condition) (equal '(0) octets))
+        "32 consecutive KeyUpdates: signalled ~S, read ~S, expected the octet after them"
+        condition octets)))

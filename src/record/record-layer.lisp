@@ -1607,6 +1607,19 @@
            (with-buffer-context (*buffer-pool*)
              (multiple-value-bind (plaintext inner-content-type)
                  (tls13-decrypt-record cipher body header)
+               ;; RFC 8446 Section 5: change_cipher_spec is never protected,
+               ;; and an inner type other than alert, handshake, or
+               ;; application_data is unexpected_message.  The interleave check
+               ;; runs first, as for the plaintext kind.
+               (unless (member inner-content-type
+                               '(#.+content-type-alert+
+                                 #.+content-type-handshake+
+                                 #.+content-type-application-data+))
+                 (check-handshake-not-interleaved (record-layer-in-handshake layer)
+                                                  inner-content-type nil)
+                 (error 'tls-handshake-error
+                        :message (format nil ":UNEXPECTED_RECORD: protected record of inner content type ~D"
+                                         inner-content-type)))
                (record-layer-hold-inbound layer inner-content-type plaintext)))))
         (t
          (record-layer-hold-inbound layer content-type (fragment)))))))
@@ -1725,9 +1738,12 @@
    here: a NewSessionTicket at a client is cached, and
    RECORD-LAYER-TICKETS-CACHED counts it; a KeyUpdate rekeys the read side and,
    when it asks, stages a KeyUpdate in reply; any other handshake message fails
-   the layer.  It never holds change_cipher_spec either: one fails the layer
-   with TLS-HANDSHAKE-ERROR.  A layer whose SIDE is NIL holds each handshake
-   record, and each change_cipher_spec record, here whole.
+   the layer.  It never holds a plaintext change_cipher_spec either: one fails
+   the layer with TLS-HANDSHAKE-ERROR.  A layer whose SIDE is NIL holds each
+   handshake record, and each plaintext change_cipher_spec record, here whole.
+   On every layer, a protected record whose inner type is change_cipher_spec,
+   or is not alert, handshake, or application_data, fails the layer with
+   TLS-HANDSHAKE-ERROR and is not held.
    ADOPT-RECORD-LAYER-FROM-TLS-STREAM gives a SIDE to the layer it returns for a
    client or server stream.
 

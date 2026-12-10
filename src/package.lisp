@@ -76,6 +76,8 @@
    #:tls-certificate-error
    #:tls-verification-error
    #:tls-alert-error
+   #:tls-alert-error-level
+   #:tls-alert-error-description
    #:tls-decode-error
    #:tls-incomplete-record-error
    #:tls-incomplete-record-error-part

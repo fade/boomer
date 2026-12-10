@@ -456,3 +456,63 @@
       (is (equal (list (list boomer:+alert-level-fatal+ boomer:+alert-decode-error+)) alerts)
           "Client, application data before the ServerHello: wrote alerts ~S, expected one fatal decode_error"
           alerts))))
+
+;;;; Data phase, inner content type of a protected record
+
+(defun sideless-layer-outcome (content-type body)
+  "Feed one record, BODY sealed with inner type CONTENT-TYPE, to a keyed layer
+   with no SIDE.  Returns the same plist as FED-INTERLEAVE-OUTCOME, without
+   :TICKETS."
+  (let* ((layer (inbound-layer :read-cipher (inbound-cipher)))
+         (condition (fed-condition layer (sealed-record (inbound-cipher) content-type body)))
+         (failed (readiness-equal layer '(:failed)))
+         (ccs (boomer::record-layer-ccs-count layer))
+         (alerts (boomer::record-layer-alert-count layer))
+         (held (if (plusp (boomer::record-layer-plaintext-available layer))
+                   (handover-drain layer)
+                   (taken-message layer))))
+    (list :condition condition :failed failed :held held :ccs ccs :alerts alerts)))
+
+(test fed-layer-refuses-a-protected-change-cipher-spec-and-an-unknown-inner-type
+  "On an adopted layer and on a keyed layer with no SIDE, an encrypted record
+   whose inner type is change_cipher_spec (20), or is not alert, handshake, or
+   application_data (24 and 99 here), fails the layer with TLS-HANDSHAKE-ERROR.
+   The message begins :UNEXPECTED_RECORD:, the answer is fatal
+   unexpected_message, and nothing is held for RECORD-LAYER-TAKE-MESSAGE or the
+   plaintext reader (RFC 8446 Section 5).
+
+   The control is an encrypted user_canceled warning alert on the same layers,
+   which is held for RECORD-LAYER-TAKE-MESSAGE and fails nothing."
+  (let ((body (interleave-octets '(1)))
+        (alert (interleave-octets '(1 90))))
+    (dolist (layer-kind '(:adopted :no-side))
+      (flet ((outcome (content-type body)
+               (if (eq layer-kind :adopted)
+                   (fed-interleave-outcome
+                    (lambda (peer) (list (sealed-record peer content-type body))))
+                   (sideless-layer-outcome content-type body))))
+        (dolist (content-type (list boomer::+content-type-change-cipher-spec+ 24 99))
+          (let* ((result (outcome content-type body))
+                 (condition (getf result :condition)))
+            (is (exact-class-p condition 'boomer:tls-handshake-error)
+                "~A layer, protected inner type ~D: signalled ~S, expected TLS-HANDSHAKE-ERROR"
+                layer-kind content-type condition)
+            (when (typep condition 'boomer:tls-error)
+              (is (eql 0 (search ":UNEXPECTED_RECORD:" (or (boomer::tls-error-message condition) "")))
+                  "~A layer, protected inner type ~D: message ~S does not begin :UNEXPECTED_RECORD:"
+                  layer-kind content-type (boomer::tls-error-message condition))
+              (is (equal (list :alert boomer:+alert-level-fatal+ boomer:+alert-unexpected-message+)
+                         (multiple-value-list (boomer::classify-record-fault condition)))
+                  "~A layer, protected inner type ~D: answer is not fatal unexpected_message"
+                  layer-kind content-type))
+            (is (getf result :failed)
+                "~A layer, protected inner type ~D: layer not failed" layer-kind content-type)
+            (is (and (zerop (length (getf result :held))) (zerop (getf result :ccs)))
+                "~A layer, protected inner type ~D: held ~S, change_cipher_spec counted ~D"
+                layer-kind content-type (getf result :held) (getf result :ccs))))
+        (let ((control (outcome boomer::+content-type-alert+ alert)))
+          (is (and (null (getf control :condition))
+                   (not (getf control :failed))
+                   (equalp alert (getf control :held)))
+              "~A layer, protected warning alert: signalled ~S, held ~S, expected the alert held"
+              layer-kind (getf control :condition) (getf control :held)))))))

@@ -77,7 +77,15 @@
     :initform 0
     :accessor tls-stream-key-update-count
     :documentation "Count of consecutive KeyUpdate messages received, checked against
-    +MAX-KEY-UPDATES+.  Reset by non-empty application data.")
+    +MAX-KEY-UPDATES+.  Reset by non-empty application data.  A solicited reply,
+    one received while KEY-UPDATE-REPLIES-OWED is positive, is not counted.")
+   (key-update-replies-owed
+    :initform 0
+    :accessor tls-stream-key-update-replies-owed
+    :documentation "Count of KeyUpdate messages with update_requested this stream has
+    sent that no received KeyUpdate has yet answered.  A KeyUpdate received while
+    it is positive is taken as the reply and decrements it.  Adoption carries it
+    to the record layer.")
    (empty-record-count
     :initform 0
     :accessor tls-stream-empty-record-count
@@ -233,10 +241,13 @@
 
 (defun tls-stream-process-key-update (stream key-update)
   "Process a KeyUpdate message, updating read keys and responding if requested."
-  ;; Check for too many key updates (DoS prevention)
-  (incf (tls-stream-key-update-count stream))
-  (when (> (tls-stream-key-update-count stream) +max-key-updates+)
-    (error 'tls-error :message ":TOO_MANY_KEY_UPDATES:"))
+  ;; Check for too many key updates (DoS prevention).  A KeyUpdate received
+  ;; while a reply to our update_requested is owed is taken as that reply and
+  ;; not counted; the peer's own request may cross ours in flight.
+  (if (plusp (tls-stream-key-update-replies-owed stream))
+      (decf (tls-stream-key-update-replies-owed stream))
+      (when (> (incf (tls-stream-key-update-count stream)) +max-key-updates+)
+        (error 'tls-error :message ":TOO_MANY_KEY_UPDATES:")))
   ;; RFC 8446 Section 4.6.3: request_update must be 0 or 1
   ;; "If an implementation receives any other value, it MUST terminate
   ;;  the connection with an illegal_parameter alert."
@@ -278,7 +289,9 @@
 
 (defun tls-stream-send-key-update (stream &key (request-update nil))
   "Send a KeyUpdate message and update our write keys.
-   REQUEST-UPDATE if true, asks the peer to also update their keys."
+   REQUEST-UPDATE if true, asks the peer to also update their keys, and adds
+   one to the replies the peer owes, so its answer is not counted toward
+   +MAX-KEY-UPDATES+."
   (let* ((ks (tls-stream-get-key-schedule stream))
          (cipher-suite (tls-stream-get-cipher-suite stream))
          (is-client (tls-stream-is-client-p stream))
@@ -292,6 +305,9 @@
     ;; This ensures the peer receives our response before we try to read more
     (record-layer-write (tls-stream-record-layer stream)
                         +content-type-handshake+ handshake-msg)
+    ;; The peer owes a KeyUpdate in reply, which is not counted as a flood
+    (when request-update
+      (incf (tls-stream-key-update-replies-owed stream)))
     (force-output (tls-stream-underlying-stream stream))
     ;; Update our traffic secret (write keys)
     (if is-client
@@ -539,8 +555,10 @@
    ADOPT-RECORD-LAYER copies them.  On a client, :RESUMPTION-SECRET,
    :TICKET-HOSTNAME, and :TICKET-VERIFIED-HOSTNAME are what
    TLS-STREAM-PROCESS-NEW-SESSION-TICKET passes to PROCESS-NEW-SESSION-TICKET.
-   A stream with no handshake object supplies :SIDE alone.  Reads STREAM and
-   changes nothing."
+   :KEY-UPDATE-REPLIES-OWED is how many KeyUpdates with update_requested STREAM
+   sent that the peer has not yet answered.  A stream with no handshake object
+   supplies :SIDE and :KEY-UPDATE-REPLIES-OWED alone.  Reads STREAM and changes
+   nothing."
   (let* ((handshake (and (slot-boundp stream 'handshake)
                          (tls-stream-handshake stream)))
          (side (typecase handshake
@@ -552,7 +570,8 @@
          (schedule (typecase handshake
                      (client-handshake (client-handshake-key-schedule handshake))
                      (server-handshake (server-handshake-key-schedule handshake)))))
-    (append (list :side side)
+    (append (list :side side
+                  :key-update-replies-owed (tls-stream-key-update-replies-owed stream))
             (when (and schedule side)
               (let ((client (key-schedule-client-application-traffic-secret schedule))
                     (server (key-schedule-server-application-traffic-secret schedule)))
@@ -614,7 +633,9 @@
    RECORD-LAYER-TAKE-MESSAGE.  A NewSessionTicket at a client is cached by the
    route this stream uses, and RECORD-LAYER-TICKETS-CACHED counts it.  A
    KeyUpdate rekeys the read side and, when it asks, stages a KeyUpdate in
-   reply; RECORD-LAYER-REQUEST-KEY-UPDATE starts one from this side.  Any other
+   reply; RECORD-LAYER-REQUEST-KEY-UPDATE starts one from this side.  Replies
+   still owed to KeyUpdates STREAM sent with update_requested cross to the layer,
+   and are not counted toward :MAX-KEY-UPDATES when they arrive.  Any other
    handshake message fails the layer.  A message split
    across records is reassembled, including one this stream had only part of
    when the handover happened: that part moves to the layer, and STREAM keeps
@@ -645,7 +666,8 @@
      :READ-CIPHER, :WRITE-CIPHER, :CIPHER-SUITE;
      :IN-PLAINTEXT, :IN-PLAINTEXT-START, :IN-HANDSHAKE;
      :SIDE, :READ-TRAFFIC-SECRET, :WRITE-TRAFFIC-SECRET;
-     :RESUMPTION-SECRET, :TICKET-HOSTNAME, :TICKET-VERIFIED-HOSTNAME.
+     :RESUMPTION-SECRET, :TICKET-HOSTNAME, :TICKET-VERIFIED-HOSTNAME;
+     :KEY-UPDATE-REPLIES-OWED.
    Each is refused rather than quietly dropped,
    because a caller that believes it supplied a cipher and did not would be
    wrong about the one thing this handover exists to get right."
@@ -654,7 +676,8 @@
                            :in-plaintext :in-plaintext-start
                            :side :read-traffic-secret :write-traffic-secret
                            :resumption-secret :ticket-hostname
-                           :ticket-verified-hostname :in-handshake))
+                           :ticket-verified-hostname :in-handshake
+                           :key-update-replies-owed))
           do (error "adopt-record-layer-from-tls-stream: ~S comes from STREAM and cannot be passed in."
                     key))
   (let ((layer (tls-stream-record-layer stream))

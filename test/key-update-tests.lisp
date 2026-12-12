@@ -406,6 +406,59 @@
                (eql 32 (boomer:tls-record-flood-limit fault)))
           "The thirty-third KeyUpdate under the default cap is refused"))))
 
+(defun answered-key-update-rounds (layer peer n &optional (request-peer-update t))
+  "Run N rounds on LAYER: stage a KeyUpdate with RECORD-LAYER-REQUEST-KEY-UPDATE
+   and REQUEST-PEER-UPDATE, drain it to PEER, and feed LAYER a KeyUpdate from
+   PEER with update_not_requested.  No application data passes either way.
+   Returns the condition each feed of PEER's KeyUpdate signalled, NIL for none."
+  (loop repeat n
+        collect (progn
+                  (boomer:record-layer-request-key-update
+                   layer :request-peer-update request-peer-update)
+                  (peer-opens peer (drained-octets layer))
+                  (prog1 (fed-condition layer (peer-sends peer boomer:+content-type-handshake+
+                                                          (key-update-message 0)))
+                    (rekey-peer-advance peer :seal)))))
+
+(test key-update-cap-ignores-replies-the-layer-requested
+  "Thirty-three rounds in which the layer sends a KeyUpdate with
+   update_requested and the peer answers with its own KeyUpdate, with no
+   application data either way, are each serviced.  The peer's answer was
+   requested, so it is not a flood, although the thirty-third answer is past the
+   default cap of 32.
+
+   The control is the same thirty-three rounds with update_not_requested, where
+   the peer's KeyUpdates were not requested: the thirty-third is refused.
+   KEY-UPDATE-CAP-SERVES-THE-LAST-AND-REFUSES-THE-NEXT covers thirty-three
+   unsolicited KeyUpdates with nothing sent."
+  (multiple-value-bind (layer peer) (key-update-layer)
+    (let ((faults (answered-key-update-rounds layer peer 33)))
+      (is (every #'null faults)
+          "33 requested KeyUpdate replies: round ~D signalled ~A; check that a requested reply is not counted toward the cap"
+          (1+ (or (position-if-not #'null faults) -1)) (find-if-not #'null faults)))
+    (is (readiness-equal layer '(:established :needs-read))))
+  (multiple-value-bind (layer peer) (key-update-layer)
+    (let ((faults (answered-key-update-rounds layer peer 33 nil)))
+      (is (every #'null (subseq faults 0 32))
+          "Thirty-two unrequested KeyUpdates are serviced")
+      (is (typep (nth 32 faults) 'boomer:tls-record-flood)
+          "The thirty-third unrequested KeyUpdate is refused: ~A" (nth 32 faults)))))
+
+(test key-update-cap-gives-no-headroom-for-requested-replies
+  "Requested replies leave the count of unsolicited KeyUpdates where it was.
+   After five rounds of update_requested answered by the peer, thirty-two
+   unsolicited KeyUpdates are serviced and the thirty-third is refused."
+  (multiple-value-bind (layer peer) (key-update-layer)
+    (is (every #'null (answered-key-update-rounds layer peer 5)))
+    (let* ((faults (send-key-updates layer peer 33))
+           (served (subseq faults 0 32)))
+      (is (every #'null served)
+          "After five requested replies, unsolicited KeyUpdate ~D signalled ~A"
+          (1+ (or (position-if-not #'null served) -1)) (find-if-not #'null served))
+      (is (typep (nth 32 faults) 'boomer:tls-record-flood)
+          "After five requested replies, the thirty-third unsolicited KeyUpdate is refused: ~A"
+          (nth 32 faults)))))
+
 ;;;; KeyUpdates the layer refuses
 
 (test key-update-with-an-out-of-range-request-is-refused-with-illegal-parameter
@@ -609,13 +662,15 @@
 
 ;;;; The key-update count on a blocking stream
 
-(defun blocking-key-update-outcome (rounds)
+(defun blocking-key-update-outcome (rounds &key sent)
   "Read with READ-BYTE from a finished blocking client stream whose transport
    supplies ROUNDS.  Each element of ROUNDS is a count of KeyUpdates, request
    0, that the server sends before one application-data record of one octet;
-   each KeyUpdate is sealed under the server keys of its generation.  Reads one
-   octet per round.  Returns (VALUES octets condition): the octets read before
-   the first condition, as a list, and that condition or NIL."
+   each KeyUpdate is sealed under the server keys of its generation.  Before
+   reading, the client calls TLS-REQUEST-KEY-UPDATE once for each element of
+   SENT, with that element as :REQUEST-PEER-UPDATE.  Reads one octet per round.
+   Returns (VALUES octets condition): the octets read before the first
+   condition, as a list, and that condition or NIL."
   (let* ((stream (post-handshake-stream))
          (peer (rekey-peer :client))
          (records (loop for count in rounds
@@ -631,6 +686,8 @@
          (octets '()))
     (setf (boomer::record-layer-stream (boomer::tls-stream-record-layer stream))
           (make-two-way-stream in out))
+    (dolist (request-peer-update sent)
+      (boomer:tls-request-key-update stream :request-peer-update request-peer-update))
     (handler-case (loop repeat (length rounds)
                         do (push (read-byte stream) octets))
       (error (condition)
@@ -667,3 +724,72 @@
     (is (and (null condition) (equal '(0) octets))
         "32 consecutive KeyUpdates: signalled ~S, read ~S, expected the octet after them"
         condition octets)))
+
+(test blocking-client-accepts-key-update-replies-it-requested-past-the-cap
+  "On a finished blocking client stream that has sent thirty-three KeyUpdates
+   with update_requested, the server's thirty-three KeyUpdates in reply, with no
+   application data between them, are serviced and the octet after them is
+   read.  A reply the client asked for is not a flood.
+
+   The control sends the same thirty-three KeyUpdates with
+   update_not_requested, so the server's thirty-three were not requested, and
+   they signal :TOO_MANY_KEY_UPDATES:.  A second control shows requested replies
+   give no headroom: after five requested, five replies and thirty-two
+   unsolicited KeyUpdates are read past, and one more unsolicited is refused."
+  (multiple-value-bind (octets condition)
+      (blocking-key-update-outcome (list 33) :sent (make-list 33 :initial-element t))
+    (is (and (null condition) (equal '(0) octets))
+        "33 requested KeyUpdate replies: signalled ~S, read ~S, expected the octet after them; check that a requested reply is not counted toward the cap"
+        condition octets))
+  (multiple-value-bind (octets condition)
+      (blocking-key-update-outcome (list 33) :sent (make-list 33 :initial-element nil))
+    (is (and (typep condition 'boomer:tls-error)
+             (equal ":TOO_MANY_KEY_UPDATES:" (boomer:tls-error-message condition))
+             (null octets))
+        "33 unrequested KeyUpdates: signalled ~S, read ~S, expected :TOO_MANY_KEY_UPDATES:"
+        condition octets))
+  (multiple-value-bind (octets condition)
+      (blocking-key-update-outcome (list 37) :sent (make-list 5 :initial-element t))
+    (is (and (null condition) (equal '(0) octets))
+        "5 requested replies then 32 unsolicited KeyUpdates: signalled ~S, read ~S, expected the octet after them"
+        condition octets))
+  (multiple-value-bind (octets condition)
+      (blocking-key-update-outcome (list 38) :sent (make-list 5 :initial-element t))
+    (is (and (typep condition 'boomer:tls-error)
+             (equal ":TOO_MANY_KEY_UPDATES:" (boomer:tls-error-message condition))
+             (null octets))
+        "5 requested replies then 33 unsolicited KeyUpdates: signalled ~S, read ~S, expected :TOO_MANY_KEY_UPDATES:"
+        condition octets)))
+
+(test adopted-layer-ignores-replies-the-blocking-stream-requested
+  "A layer adopted from a blocking client stream that sent two KeyUpdates with
+   update_requested, under a key-update cap of 3, services the server's two
+   replies and three unsolicited KeyUpdates, and refuses a sixth.  The replies
+   the stream was owed cross the adoption.
+
+   The control adopts a stream that sent the two KeyUpdates with
+   update_not_requested, where the fourth KeyUpdate is refused."
+  (flet ((faults (request-peer-update)
+           (let ((stream (post-handshake-stream))
+                 (peer (rekey-peer :client)))
+             (setf (boomer::record-layer-stream (boomer::tls-stream-record-layer stream))
+                   (make-two-way-stream (flexi-streams:make-in-memory-input-stream
+                                         (boomer::octet-vector))
+                                        (flexi-streams:make-in-memory-output-stream)))
+             (loop repeat 2
+                   do (boomer:tls-request-key-update
+                       stream :request-peer-update request-peer-update))
+             (send-key-updates (boomer::adopt-record-layer-from-tls-stream
+                                stream :max-key-updates 3)
+                               peer 6))))
+    (let ((requested (faults t)))
+      (is (every #'null (subseq requested 0 5))
+          "Two requested replies and three unsolicited KeyUpdates: KeyUpdate ~D signalled ~A; check that adoption carries the replies owed"
+          (1+ (or (position-if-not #'null (subseq requested 0 5)) -1))
+          (find-if-not #'null (subseq requested 0 5)))
+      (is (typep (nth 5 requested) 'boomer:tls-record-flood)
+          "The sixth KeyUpdate is refused: ~A" (nth 5 requested)))
+    (let ((unrequested (faults nil)))
+      (is (every #'null (subseq unrequested 0 3)))
+      (is (typep (nth 3 unrequested) 'boomer:tls-record-flood)
+          "With nothing requested, the fourth KeyUpdate is refused: ~A" (nth 3 unrequested)))))

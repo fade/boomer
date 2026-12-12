@@ -1146,7 +1146,8 @@
    the hazard the whole design is arranged against: a cipher built fresh from
    the same key starts its sequence number at zero, which spends nonces the
    connection has already used.  Others are the traffic secrets and the inputs
-   a NewSessionTicket needs, which come from the handshake the stream ran.
+   a NewSessionTicket needs, which come from the handshake the stream ran, and
+   the count of KeyUpdate replies the stream is owed.
 
    The point of the test is that the answer is the same every time.  Refusing
    some and quietly dropping others leaves a caller believing it installed
@@ -1165,7 +1166,7 @@
                         :in-plaintext :in-plaintext-start
                         :side :read-traffic-secret :write-traffic-secret
                         :resumption-secret :ticket-hostname :ticket-verified-hostname
-                        :in-handshake))
+                        :in-handshake :key-update-replies-owed))
         (caller-keys '(:max-send-fragment :request-context
                        :max-in-ciphertext :max-in-plaintext
                        :max-out-plaintext :max-out-ciphertext
@@ -1183,7 +1184,8 @@
                       ((:read-traffic-secret :write-traffic-secret :resumption-secret)
                        (boomer::make-octet-vector 32 :initial-element 1))
                       ((:ticket-hostname :ticket-verified-hostname) "refused.test")
-                      (:in-handshake (copy-seq partial))))
+                      (:in-handshake (copy-seq partial))
+                      (:key-update-replies-owed 1)))
              (refusal nil))
         (setf (boomer::tls-stream-handshake-message-buffer stream)
               (boomer::handshake-buffer-append nil partial))

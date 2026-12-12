@@ -314,12 +314,17 @@
   ;; the part the blocking stream had reassembled.
   (in-handshake nil :type (or null (vector octet)))
   ;; KeyUpdate state.  KEY-UPDATE-COUNT counts KeyUpdate messages received with
-  ;; no non-empty application data between them.  OUT-KEY-UPDATES holds the
-  ;; plaintext of each KeyUpdate this layer staged and has not framed, in
-  ;; staging order.  OUT-RECORD-KEY-UPDATE is true while the outstanding record
+  ;; no non-empty application data between them, except solicited replies.
+  ;; KEY-UPDATE-REPLIES-OWED counts the KeyUpdates with update_requested this
+  ;; side has staged, or sent before adoption, that no received KeyUpdate has
+  ;; yet answered; a KeyUpdate received while it is positive is the reply,
+  ;; decrements it, and is not counted.  OUT-KEY-UPDATES holds the plaintext of
+  ;; each KeyUpdate this layer staged and has not framed, in staging order.
+  ;; OUT-RECORD-KEY-UPDATE is true while the outstanding record
   ;; is one of those: acknowledging its last octet advances the write traffic
   ;; secret and installs the write keys derived from it.
   (key-update-count 0 :type fixnum)
+  (key-update-replies-owed 0 :type (and fixnum unsigned-byte))
   (out-key-updates nil :type list)
   (out-record-key-update nil :type boolean))
 
@@ -366,7 +371,8 @@
    caps the fed path enforces.  Each is how many units of its kind are served
    with no non-empty application data between them before the next is refused
    with TLS-RECORD-FLOOD.  The units are empty application-data records, alert
-   records, and KeyUpdate messages.  The three default to +MAX-EMPTY-RECORDS+,
+   records, and KeyUpdate messages other than the peer's replies to this side's
+   update_requested.  The three default to +MAX-EMPTY-RECORDS+,
    +MAX-WARNING-ALERTS+, and +MAX-KEY-UPDATES+."
   (%make-record-layer :stream stream
                       :max-send-fragment max-send-fragment
@@ -401,6 +407,7 @@
                                        side read-traffic-secret write-traffic-secret
                                        resumption-secret ticket-hostname
                                        ticket-verified-hostname in-handshake
+                                       (key-update-replies-owed 0)
                                        (max-send-fragment +max-record-size+)
                                        request-context
                                        (max-in-ciphertext +max-record-size-with-padding+)
@@ -430,6 +437,9 @@
    are what caching a NewSessionTicket needs.  The three secrets are copied into
    fresh vectors, and the layer keeps no reference to the vectors passed.
    IN-HANDSHAKE is a partly reassembled handshake message, taken by reference.
+   KEY-UPDATE-REPLIES-OWED is how many KeyUpdates with update_requested this
+   side sent that the peer has not yet answered; that many received KeyUpdates
+   are taken as the answers and not counted toward MAX-KEY-UPDATES.
 
    The remaining arguments carry the meanings they have for MAKE-RECORD-LAYER."
   (unless (aead-cipher-p read-cipher)
@@ -450,6 +460,7 @@
   (check-type ticket-hostname (or null string))
   (check-type ticket-verified-hostname (or null string))
   (check-type in-handshake (or null (vector octet)))
+  (check-type key-update-replies-owed (and fixnum unsigned-byte))
   (flet ((own-copy (secret)
            (and secret (copy-seq secret))))
     (%make-record-layer :stream stream
@@ -482,7 +493,8 @@
                         :resumption-secret (own-copy resumption-secret)
                         :ticket-hostname ticket-hostname
                         :ticket-verified-hostname ticket-verified-hostname
-                        :in-handshake in-handshake)))
+                        :in-handshake in-handshake
+                        :key-update-replies-owed key-update-replies-owed)))
 
 ;;; Serving the plaintext held in IN-PLAINTEXT.
 ;;;
@@ -954,9 +966,10 @@
 
    A staged KeyUpdate is the next record framed once the outstanding record has
    drained, unless a fatal alert is staged, which drops it.  Acknowledging its
-   last octet advances the write keys.  Signals TLS-RECORD-LAYER-ENDED, with
-   operation :KEY-UPDATE, once the layer has failed or close_notify has been
-   staged."
+   last octet advances the write keys.  A REQUEST-UPDATE of 1, update_requested,
+   adds one to the replies the peer owes, so its answer is not counted toward
+   the key-update cap.  Signals TLS-RECORD-LAYER-ENDED, with operation
+   :KEY-UPDATE, once the layer has failed or close_notify has been staged."
   (declare (type record-layer layer)
            (type (unsigned-byte 8) request-update))
   (cond ((record-layer-failed-p layer)
@@ -971,6 +984,8 @@
         (nconc (record-layer-out-key-updates layer)
                (list (wrap-handshake-message +handshake-key-update+
                                              (octet-vector request-update)))))
+  (when (= request-update 1)
+    (incf (record-layer-key-update-replies-owed layer)))
   nil)
 
 (defun record-layer-request-key-update (layer &key (request-peer-update t))
@@ -1352,8 +1367,10 @@
      a body other than one octet signals TLS-DECODE-ERROR;
      a layer holding no read traffic secret signals
      TLS-POST-HANDSHAKE-UNSERVICED;
-     a KeyUpdate past MAX-KEY-UPDATES with no non-empty application data since
-     the count restarted signals TLS-RECORD-FLOOD of kind :KEY-UPDATES;
+     a KeyUpdate received while a reply to this side's update_requested is
+     owed is that reply, and is not counted; any other KeyUpdate past
+     MAX-KEY-UPDATES with no non-empty application data since the count
+     restarted signals TLS-RECORD-FLOOD of kind :KEY-UPDATES;
      a request_update other than 0 or 1 signals TLS-KEY-UPDATE-REQUEST-INVALID;
      further octets after the KeyUpdate in its record signal
      TLS-HANDSHAKE-ERROR, because a key change must fall on a record boundary
@@ -1366,12 +1383,16 @@
     (error 'tls-post-handshake-unserviced
            :content-type +content-type-handshake+
            :message-type +handshake-key-update+))
-  (when (> (incf (record-layer-key-update-count layer))
-           (record-layer-max-key-updates layer))
-    (error 'tls-record-flood
-           :content-type +content-type-handshake+
-           :kind :key-updates
-           :limit (record-layer-max-key-updates layer)))
+  ;; Any KeyUpdate received while a reply is owed is taken as that reply, since
+  ;; the peer's own request may cross this side's in flight.
+  (if (plusp (record-layer-key-update-replies-owed layer))
+      (decf (record-layer-key-update-replies-owed layer))
+      (when (> (incf (record-layer-key-update-count layer))
+               (record-layer-max-key-updates layer))
+        (error 'tls-record-flood
+               :content-type +content-type-handshake+
+               :kind :key-updates
+               :limit (record-layer-max-key-updates layer))))
   ;; update_not_requested is 0 and update_requested is 1.  The named constants
   ;; are defined with the handshake messages, which load after this file.
   (let ((request (aref message 4)))

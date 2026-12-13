@@ -161,4 +161,5 @@
   :serial t
   :components ((:module "test/acme"
                 :serial t
-                :components ((:file "client-retry-tests")))))
+                :components ((:file "client-retry-tests")
+                             (:file "asn1-encoding-tests")))))

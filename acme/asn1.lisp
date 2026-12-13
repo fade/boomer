@@ -109,11 +109,19 @@
     (encode-der +asn1-integer+ bytes)))
 
 (defun encode-integer-bytes (bytes)
-  "Encode a byte vector as ASN.1 INTEGER (adding leading 0 if needed)."
-  (let ((content (if (and (> (length bytes) 0)
-                          (>= (aref bytes 0) 128))
-                     (concatenate '(vector (unsigned-byte 8)) #(0) bytes)
-                     bytes)))
+  "Encode BYTES, an unsigned big-endian magnitude, as a minimal DER INTEGER.
+Leading zero octets are dropped, so a fixed-width value such as an ECDSA r
+or s encodes minimally. An all-zero or empty BYTES encodes as a single 0x00
+octet. A 0x00 octet is then prepended when the first remaining octet has its
+top bit set, so the value reads as positive."
+  (let* ((start (position-if #'plusp bytes))
+         (magnitude (if start
+                        (coerce (subseq bytes start) '(vector (unsigned-byte 8)))
+                        (make-array 1 :element-type '(unsigned-byte 8)
+                                      :initial-element 0)))
+         (content (if (logbitp 7 (aref magnitude 0))
+                      (concatenate '(vector (unsigned-byte 8)) #(0) magnitude)
+                      magnitude)))
     (encode-der +asn1-integer+ content)))
 
 (defun integer-to-bytes (n)

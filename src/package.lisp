@@ -46,6 +46,7 @@
    #:certificate-not-after
    #:certificate-free
    #:verify-hostname
+   #:verify-certificate-chain
 
    ;; Hostname-verification policy
    #:hostname-policy

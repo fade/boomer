@@ -239,6 +239,17 @@
       (is (boomer::verify-certificate-chain (list cert) (list cert))
           "Self-signed cert should pass if explicitly trusted"))))
 
+(test chain-verification-is-public
+  "VERIFY-CERTIFICATE-CHAIN is external in BOOMER, so a caller outside the
+   package verifies a chain without a double-colon reference.
+
+   The control is PARSE-CERTIFICATE-FROM-FILE, which is external."
+  (dolist (name '("PARSE-CERTIFICATE-FROM-FILE" "VERIFY-CERTIFICATE-CHAIN"))
+    (multiple-value-bind (symbol status) (find-symbol name :boomer)
+      (is (and symbol (eq status :external))
+          "~A in BOOMER: status ~S, expected :EXTERNAL; check the export list in src/package.lisp"
+          name status))))
+
 (test parse-superfish-ca
   "Test parsing the Superfish malware CA certificate"
   (let* ((cert-path (test-cert-path "ca-superfish.crt"))
